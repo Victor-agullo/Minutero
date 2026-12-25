@@ -1,7 +1,5 @@
 use std::sync::mpsc::Sender;
 pub const WHISPER_SAMPLE_RATE: u32 = 16000;
-pub const CHUNK_DURATION_SECS: u32 = 5;
-pub const SILENCE_THRESHOLD: f32 = 0.1;
 
 // ── Tipos de fuente de audio ──────────────────────────────────────────────
 
@@ -102,7 +100,7 @@ pub struct DiarizeConfig {
     pub mode: DiarizeMode,
     /// Nº de hablantes (solo en modo Manual).
     pub num_speakers: usize,
-    /// Umbral de similitud coseno (solo en modo Auto, 0.0–1.0).
+    /// Similitud a partir de la cual dos voces son la misma (solo en modo Auto).
     pub threshold: f32,
 }
 
@@ -169,6 +167,16 @@ pub struct TranscriptSegment {
     pub speaker_id: Option<usize>,
 }
 
+/// Línea de la transcripción en vivo.
+#[derive(Clone, Debug)]
+pub struct LiveLine {
+    pub id: u64,
+    /// Nombre de la fuente de audio (interlocutor configurado).
+    pub name: String,
+    pub text: String,
+    pub speaker_id: Option<usize>,
+}
+
 // ── Entrada de timeline de diarización ────────────────────────────────────
 
 #[derive(Clone, Debug)]
@@ -182,12 +190,17 @@ pub struct TimelineEntry {
 
 pub enum AudioMessage {
     Status(String),
-    Transcription {
-        text: String,
+    Line {
+        id: u64,
         name: String,
+        text: String,
         speaker_id: Option<usize>,
     },
+    /// Correcciones de hablante `(id de línea, hablante)` sobre líneas ya enviadas.
+    Speakers(Vec<(u64, usize)>),
     Error(String),
+    /// Se ha transcrito todo el audio capturado; no llegarán más mensajes.
+    Finished,
 }
 
 // ── Mensajes de comunicación vídeo → UI ───────────────────────────────────
@@ -227,3 +240,29 @@ pub enum View {
 // ── Alias ─────────────────────────────────────────────────────────────────
 
 pub type UiSender = Sender<AudioMessage>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn language_labels() {
+        let label = |source_lang, translate_to_english| {
+            let c = LanguageConfig { source_lang, translate_to_english };
+            (c.source_label(), c.dest_label())
+        };
+        for (_, code) in SOURCE_LANGUAGES {
+            assert!(!label(*code, false).0.is_empty());
+        }
+        assert_eq!(label(Some("es"), false), ("Español", "Original (sin traducción)"));
+        assert_eq!(label(Some("ru"), true), ("ru", "English (traducir)"));
+        assert_eq!(LanguageConfig::default().source_label(), "English");
+    }
+
+    #[test]
+    fn speakers_get_distinct_colors() {
+        assert_eq!(SpeakerInfo::new(0).label, "Speaker 1");
+        assert_ne!(SpeakerInfo::new(0).color, SpeakerInfo::new(1).color);
+        assert_eq!(SpeakerInfo::new(8).color, SpeakerInfo::new(0).color);
+    }
+}

@@ -1,0 +1,60 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+jobs:
+  unit:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Dependencias (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libclang-dev libasound2-dev ffmpeg
+      - name: Dependencias (Windows)
+        if: runner.os == 'Windows'
+        run: choco install llvm ffmpeg -y --no-progress
+      - name: Dependencias (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --lib --test program --locked
+
+  coverage:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - run: sudo apt-get update && sudo apt-get install -y libclang-dev libasound2-dev ffmpeg
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        with:
+          path: target/test-models
+          key: test-models-v1
+      - name: Cobertura de líneas del 100 %
+        env:
+          MINUTERO_TEST_MODELS: ${{ github.workspace }}/target/test-models
+        run: cargo llvm-cov --locked --fail-uncovered-lines 0 --show-missing-lines -- --include-ignored
+
+  installers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck install.sh
+      - name: Sintaxis de install.ps1
+        shell: pwsh
+        run: |
+          $errors = $null
+          [void][Management.Automation.Language.Parser]::ParseFile("$PWD/install.ps1", [ref]$null, [ref]$errors)
+          if ($errors) { $errors; exit 1 }

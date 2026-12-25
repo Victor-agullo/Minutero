@@ -1,0 +1,4 @@
+[env]
+# Dispositivos de audio simulados para las pruebas en Linux (sin tarjeta de sonido).
+# La aplicación no lo usa: captura con PulseAudio/PipeWire.
+ALSA_CONFIG_PATH = { value = "tests/fixtures/asound.conf", relative = true }

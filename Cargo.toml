@@ -1,39 +1,50 @@
 [package]
 name = "transcriptor"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 
 [dependencies]
 anyhow = "1.0.102"
 chrono = "0.4.45"
-cpal = "0.18.1"
 eframe = "0.34.3"
 egui = "0.34.3"
 futures-util = "0.3.32"
 ndarray = "0.17.2"
-num-traits = "0.2.19"
-ort = { version = "2.0.0-rc.12", default-features = true }
-rubato = "3.0.0"
+# api-17: la versión mínima que se usa, para poder enlazar también con ONNX Runtime
+# antiguos (el último con soporte para Mac Intel es el 1.23).
+ort = { version = "2.0.0-rc.12", default-features = false, features = ["std", "download-binaries", "copy-dylibs", "tls-rustls", "api-17"] }
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "stream"] }
 rfd = "0.17.2"
 rustfft = "6.4.1"
 tokio = { version = "1.52.3", features = ["full"] }
 whisper-rs = { version = "0.16.0" }
-sysinfo = { version = "0.39", default-features = false, features = ["system"] }
+
+# En Linux se captura con las utilidades de PulseAudio; ahí cpal solo hace falta para los tests.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+cpal = "0.18.1"
+
+[dev-dependencies]
+cpal = "0.18.1"
+egui_kittest = { version = "0.34.3", features = ["eframe"] }
+tempfile = "3"
 
 [features]
-# ── Aceleración por GPU ────────────────────────────────────────────────────
-# NVIDIA — Linux y Windows (Whisper + Diarización)
-cuda      = ["whisper-rs/cuda", "ort/cuda"]
+# ── Aceleración de Whisper por GPU ─────────────────────────────────────────
+# La identificación de hablantes usa siempre la CPU (va varias veces más rápido
+# que el tiempo real).
 
-# AMD — Linux (ROCm/HIP). Diarización usa CPU (ort no soporta ROCm).
-rocm      = ["whisper-rs/hipblas"]
+# NVIDIA — Linux y Windows. Requiere CUDA 12.
+cuda   = ["whisper-rs/cuda"]
 
-# Intel — Linux (oneAPI SYCL). Diarización usa CPU.
-intel     = ["whisper-rs/intel-sycl"]
+# AMD — Linux (ROCm/HIP)
+rocm   = ["whisper-rs/hipblas"]
 
-# Apple Silicon — macOS (Metal + Neural Engine via CoreML)
-metal     = ["whisper-rs/metal", "whisper-rs/coreml", "ort/coreml"]
+# Intel — Linux (oneAPI SYCL)
+intel  = ["whisper-rs/intel-sycl"]
 
-# Windows AMD + Intel — DirectML (Whisper via CMAKE_ARGS, Diarización via ort)
-directml  = ["ort/directml"]
+# Apple Silicon — macOS
+metal  = ["whisper-rs/metal"]
+
+# Cualquier GPU con controlador Vulkan (AMD, Intel, NVIDIA) — Linux y Windows.
+# No necesita CUDA ni ROCm: basta el controlador de la tarjeta.
+vulkan = ["whisper-rs/vulkan"]

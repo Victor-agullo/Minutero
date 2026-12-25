@@ -1,533 +1,414 @@
-use anyhow::{Result, anyhow};
-use cpal::traits::{DeviceTrait, HostTrait};
-#[cfg(not(target_os = "linux"))]
-use cpal::traits::StreamTrait as _;
-use cpal::Host;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+//! Transcripción en vivo: captura → segmentación por pausas → Whisper → hablantes.
+
+use anyhow::{Result, anyhow, bail};
 use std::path::Path;
-use std::io::Write;
-use std::thread;
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext};
-use tokio::runtime::Runtime;
-use futures_util::StreamExt;
-use reqwest::Client;
-#[cfg(target_os = "linux")]
-use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::asr::{Transcriber, WhisperModel};
+use crate::capture::{self, Capture};
 use crate::data::{
-    AudioMessage, DiarizeConfig, InterlocutorProfile, LanguageConfig,
-    SourceType, DeviceInfo, UiSender,
-    WHISPER_SAMPLE_RATE, CHUNK_DURATION_SECS, SILENCE_THRESHOLD,
+    AudioMessage, DiarizeConfig, InterlocutorProfile, LanguageConfig, SourceType, UiSender, WHISPER_SAMPLE_RATE,
 };
-use crate::diarize::{
-    DiarizeEngine, IncrementalClusterer, download_diarize_model,
-    DEFAULT_DIARIZE_MODEL_URL,
-};
+use crate::diarize::{Embedder, OnnxEmbedder, SpeakerTracker, Speakers, Turn, split_by_speaker, voice_windows};
+use crate::models;
+use crate::resample::{Resampler, to_mono};
+use crate::segmenter::{Segmenter, Utterance};
 
-// ── Enumeración de dispositivos ────────────────────────────────────────────
+const LAG_WARNING_SECS: f64 = 20.0;
 
-pub fn get_available_devices(host: &Host, is_input: bool) -> Vec<DeviceInfo> {
-    #[cfg(target_os = "linux")]
-    if is_input {
-        return get_linux_input_devices();
-    }
-
-    let mut devices: Vec<DeviceInfo> = Vec::new();
-    let iter = if is_input { host.input_devices() } else { host.output_devices() };
-
-    if let Ok(device_list) = iter {
-        let mut real_index = 0;
-        for device in device_list {
-            if let Ok(desc) = device.description() {
-                let name = desc.name().to_string();
-
-                #[cfg(target_os = "linux")]
-                if is_input && (name.contains(".monitor") || name.contains("Monitor of")) {
-                    continue;
-                }
-
-                devices.push(DeviceInfo {
-                    id: real_index,
-                    name: name.clone(),
-                    technical_name: Some(name),
-                });
-                real_index += 1;
-            }
-        }
-    }
-
-    devices
+/// Identificación de hablantes, compartida por todas las fuentes de la sesión
+/// para que «Speaker 1» sea la misma persona en todas ellas.
+struct Diarizer {
+    embedder: Box<dyn Embedder>,
+    tracker: SpeakerTracker,
 }
 
-#[cfg(target_os = "linux")]
-fn get_linux_input_devices() -> Vec<DeviceInfo> {
-    let mut devices = vec![];
-
-    let output = Command::new("pactl")
-        .args(&["list", "sources", "short"])
-        .output();
-
-    if let Ok(out) = output {
-        let sources = String::from_utf8_lossy(&out.stdout);
-
-        for line in sources.lines() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 2 {
-                let tech_name = parts[1].to_string();
-
-                if !tech_name.contains(".monitor") && tech_name.starts_with("alsa_input") {
-                    let mut description = tech_name.clone();
-
-                    if let Ok(desc_out) = Command::new("pactl").args(&["list", "sources"]).output() {
-                        let full_list = String::from_utf8_lossy(&desc_out.stdout);
-                        let mut found = false;
-                        for desc_line in full_list.lines() {
-                            if desc_line.contains(&format!("Name: {}", tech_name)) {
-                                found = true;
-                            } else if found && desc_line.trim().starts_with("Description:") {
-                                description = desc_line.replace("Description:", "").trim().to_string();
-                                break;
-                            }
-                        }
-                    }
-
-                    devices.push(DeviceInfo {
-                        id: devices.len(),
-                        name: description,
-                        technical_name: Some(tech_name),
-                    });
-                }
-            }
-        }
-    }
-
-    devices
+struct Session<'a> {
+    tx: UiSender,
+    stop: &'a AtomicBool,
+    diarizer: Option<Mutex<Diarizer>>,
+    next_id: AtomicU64,
+    /// Retraso (s) a partir del cual se avisa de que el equipo no da abasto.
+    max_lag: f64,
 }
-
-// ── Hilo principal de audio ────────────────────────────────────────────────
 
 pub fn audio_thread_main(
-    model_name: String,
-    tx_ui: UiSender,
-    stop_signal: Arc<AtomicBool>,
+    models_dir: &Path,
+    model_name: &str,
+    tx: UiSender,
+    stop: Arc<AtomicBool>,
     profiles: Vec<InterlocutorProfile>,
-    lang_config: LanguageConfig,
-    diarize_config: DiarizeConfig,
+    lang: LanguageConfig,
+    diarize: DiarizeConfig,
 ) -> Result<()> {
-    tx_ui.send(AudioMessage::Status("Verificando modelo Whisper...".to_string()))?;
+    let status = |s: String| {
+        let _ = tx.send(AudioMessage::Status(s));
+    };
+    status("Verificando modelo Whisper...".into());
+    let whisper_path = models::ensure_whisper(models_dir, model_name, &status)?;
 
-    let model_path = Runtime::new()?
-        .block_on(download_whisper_model(&model_name))?;
+    let mut embedder: Option<Box<dyn Embedder>> = None;
+    if diarize.enabled {
+        status("Cargando modelo de hablantes...".into());
+        match models::ensure_speaker_model(models_dir, &status).and_then(|p| OnnxEmbedder::load(&p)) {
+            Ok(e) => embedder = Some(Box::new(e)),
+            Err(e) => {
+                let _ = tx.send(AudioMessage::Error(format!("Se transcribirá sin identificar hablantes: {e:#}")));
+            }
+        }
+    }
 
-    // Cargar motor de diarización si está habilitado
-    let diarize_engine: Option<Arc<Mutex<DiarizeEngine>>> = if diarize_config.enabled {
-        tx_ui.send(AudioMessage::Status("Cargando modelo de diarización...".to_string()))?;
-        match Runtime::new()?.block_on(download_diarize_model(DEFAULT_DIARIZE_MODEL_URL)) {
-            Ok(diarize_path) => match DiarizeEngine::new(&diarize_path) {
-                Ok(engine) => {
-                    tx_ui.send(AudioMessage::Status("✅ Diarización lista.".to_string()))?;
-                    Some(Arc::new(Mutex::new(engine)))
+    status("Cargando modelo Whisper...".into());
+    // Un único modelo en memoria para todas las fuentes.
+    let whisper = WhisperModel::load(&whisper_path)?;
+    let session = Session {
+        tx: tx.clone(),
+        stop: &stop,
+        diarizer: embedder.map(|embedder| {
+            Mutex::new(Diarizer { embedder, tracker: SpeakerTracker::new(Speakers::for_live(&diarize)) })
+        }),
+        next_id: AtomicU64::new(0),
+        max_lag: LAG_WARNING_SECS,
+    };
+    let details = format!(
+        "[{}→{}]{}", lang.source_label(), lang.dest_label(),
+        if session.diarizer.is_some() { " [hablantes ON]" } else { "" },
+    );
+    run_sources(&session, &profiles, &details, &capture::open, &|| Ok(Box::new(whisper.session(&lang)?)));
+    let _ = tx.send(AudioMessage::Finished);
+    Ok(())
+}
+
+type OpenCapture<'a> = &'a (dyn Fn(&InterlocutorProfile) -> Result<Capture> + Sync);
+type NewTranscriber<'a> = &'a (dyn Fn() -> Result<Box<dyn Transcriber>> + Sync);
+
+/// Atiende cada fuente en su propio hilo y vuelve cuando todas han terminado.
+fn run_sources(
+    session: &Session,
+    profiles: &[InterlocutorProfile],
+    details: &str,
+    open: OpenCapture,
+    transcriber: NewTranscriber,
+) {
+    std::thread::scope(|scope| {
+        for profile in profiles {
+            scope.spawn(move || {
+                let run = || {
+                    let mut transcriber = transcriber()?;
+                    let capture = open(profile)?;
+                    let icon = match profile.source_type {
+                        SourceType::Input => "🎤",
+                        SourceType::Output => "🔊",
+                    };
+                    session.tx.send(AudioMessage::Status(format!("{icon} Escuchando a {} {details}", profile.name)))?;
+                    session.listen(&profile.name, capture, transcriber.as_mut())
+                };
+                if let Err(e) = run() {
+                    let _ = session.tx.send(AudioMessage::Error(format!("{}: {e:#}", profile.name)));
                 }
+            });
+        }
+    });
+}
+
+impl Session<'_> {
+    fn listen(&self, name: &str, capture: Capture, transcriber: &mut dyn Transcriber) -> Result<()> {
+        let Capture { rx, rate, channels, guard } = capture;
+        let mut guard = Some(guard);
+        let mut resampler = Resampler::new(rate, WHISPER_SAMPLE_RATE);
+        let mut segmenter = Segmenter::default();
+        let began = Instant::now();
+        let mut heard = 0usize;
+
+        loop {
+            // Al detener se cierra la captura, pero se sigue leyendo hasta vaciar
+            // la cola: así no se pierden las últimas palabras.
+            if guard.is_some() && self.stop.load(Ordering::SeqCst) {
+                guard = None;
+            }
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(block) => {
+                    heard += block.len() / channels;
+                    for utterance in segmenter.push(&resampler.process(&to_mono(&block, channels))) {
+                        self.process(name, &utterance, transcriber)?;
+                        let lag = began.elapsed().as_secs_f64() - heard as f64 / rate as f64;
+                        if lag > self.max_lag {
+                            self.tx.send(AudioMessage::Status(format!(
+                                "⏳ La transcripción va {lag:.0} s por detrás. Prueba con un modelo más pequeño."
+                            )))?;
+                        }
+                    }
+                }
+                // Con la captura cerrada, el silencio en la cola es el final aunque el
+                // sistema de audio no haya soltado su extremo.
+                Err(RecvTimeoutError::Timeout) if guard.is_none() => break,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        if let Some(last) = segmenter.flush() {
+            self.process(name, &last, transcriber)?;
+        }
+        if guard.is_some() {
+            bail!("la captura se ha interrumpido (¿se ha desconectado el dispositivo?)");
+        }
+        Ok(())
+    }
+
+    fn process(&self, name: &str, utterance: &Utterance, transcriber: &mut dyn Transcriber) -> Result<()> {
+        let words = transcriber.transcribe(&utterance.samples)?.concat();
+        if words.is_empty() {
+            return Ok(());
+        }
+        let utterance_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut diarizer = match &self.diarizer {
+            Some(d) => Some(d.lock().map_err(|_| anyhow!("falló la identificación de hablantes"))?),
+            None => None,
+        };
+        let turns: Vec<Turn> = match diarizer.as_deref_mut() {
+            Some(d) => match voice_windows(d.embedder.as_mut(), &utterance.samples, &mut |_| true) {
+                Ok(windows) => d.tracker.add(utterance_id, windows),
                 Err(e) => {
-                    tx_ui.send(AudioMessage::Status(format!(
-                        "⚠️ Diarización no disponible: {:?}", e
-                    )))?;
-                    None
+                    self.tx.send(AudioMessage::Status(format!("⚠️ Hablante no identificado: {e:#}")))?;
+                    vec![]
                 }
             },
-            Err(e) => {
-                tx_ui.send(AudioMessage::Status(format!(
-                    "⚠️ Modelo diarización no descargado: {:?}", e
-                )))?;
-                None
+            None => vec![],
+        };
+
+        for piece in split_by_speaker(&words, &turns) {
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            if let Some(d) = diarizer.as_deref_mut() {
+                d.tracker.track_line(id, utterance_id, &piece);
+            }
+            self.tx.send(AudioMessage::Line {
+                id, name: name.into(), text: piece.text, speaker_id: piece.speaker,
+            })?;
+        }
+        if let Some(d) = diarizer.as_deref_mut() {
+            let corrections = d.tracker.corrections();
+            if !corrections.is_empty() {
+                self.tx.send(AudioMessage::Speakers(corrections))?;
             }
         }
-    } else {
-        None
-    };
+        Ok(())
+    }
+}
 
-    let threshold = diarize_config.threshold;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::asr::Word;
+    use crate::diarize::{DEFAULT_COSINE_THRESHOLD, tests::voice};
+    use std::sync::mpsc::{Receiver, channel};
 
-    for profile in profiles {
-        let tx_func = tx_ui.clone();
-        let tx_err  = tx_ui.clone();
-        let stop    = stop_signal.clone();
-        let model   = model_path.clone();
-        let lang    = lang_config.clone();
-        let name    = profile.name.clone();
-        let engine  = diarize_engine.clone();
+    const SR: usize = WHISPER_SAMPLE_RATE as usize;
 
-        thread::spawn(move || {
-            if let Err(e) = run_single_stream(profile, model, tx_func, stop, lang, engine, threshold) {
-                let _ = tx_err.send(AudioMessage::Error(format!("Error en {}: {:?}", name, e)));
+    /// Voz sintética; el volumen distingue a dos «personas» (véase `FakeEmbedder`).
+    fn speech(secs: f64, amplitude: f32) -> Vec<f32> {
+        (0..(secs * SR as f64) as usize)
+            .map(|i| {
+                let t = i as f32 / SR as f32;
+                (t * 1200.0).sin() * amplitude * (t * 12.6).sin().abs().max(0.02)
+            })
+            .collect()
+    }
+
+    /// Persona 0 si habla flojo, 1 si habla fuerte.
+    struct FakeEmbedder;
+    impl Embedder for FakeEmbedder {
+        fn embed(&mut self, audio: &[f32]) -> Result<Vec<f32>> {
+            let peak = audio.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+            if peak > 0.8 {
+                bail!("saturado");
             }
+            Ok(voice((peak > 0.3) as usize, 0))
+        }
+    }
+
+    /// Devuelve una palabra que identifica la duración de lo que recibe.
+    struct FakeAsr;
+    impl Transcriber for FakeAsr {
+        fn transcribe(&mut self, audio: &[f32]) -> Result<Vec<Vec<Word>>> {
+            let secs = audio.len() as f64 / SR as f64;
+            if secs < 1.0 {
+                return Ok(vec![]);
+            }
+            Ok(vec![vec![Word { start: 0.0, end: secs, text: format!(" {secs:.0}s.") }]])
+        }
+    }
+
+    fn profile(name: &str) -> InterlocutorProfile {
+        InterlocutorProfile {
+            id: 0, device_id: 0, name: name.into(), is_active: true, technical_name: None,
+            source_type: if name == "Sala" { SourceType::Output } else { SourceType::Input },
+        }
+    }
+
+    /// Ejecuta una sesión con audio simulado; la captura termina al agotarse.
+    fn run(audio: Vec<f32>, diarize: bool, stop: bool) -> Vec<AudioMessage> {
+        let (tx, rx) = channel();
+        let stop = AtomicBool::new(stop);
+        let session = Session {
+            tx,
+            stop: &stop,
+            diarizer: diarize.then(|| Mutex::new(Diarizer {
+                embedder: Box::new(FakeEmbedder),
+                tracker: SpeakerTracker::new(Speakers::Auto { threshold: DEFAULT_COSINE_THRESHOLD }),
+            })),
+            next_id: AtomicU64::new(0),
+            max_lag: LAG_WARNING_SECS,
+        };
+        let open = |_: &InterlocutorProfile| {
+            let (tx, rx) = channel();
+            for block in audio.chunks(1600) {
+                tx.send(block.to_vec())?;
+            }
+            Ok(Capture { rx, rate: 16000, channels: 1, guard: Box::new(()) })
+        };
+        run_sources(&session, &[profile("Sala")], "", &open, &|| Ok(Box::new(FakeAsr)));
+        drop(session);
+        rx.iter().collect()
+    }
+
+    fn lines(msgs: &[AudioMessage]) -> Vec<(String, Option<usize>)> {
+        msgs.iter().filter_map(|m| match m {
+            AudioMessage::Line { text, speaker_id, .. } => Some((text.clone(), *speaker_id)),
+            _ => None,
+        }).collect()
+    }
+
+    fn errors(msgs: &[AudioMessage]) -> Vec<&str> {
+        msgs.iter().filter_map(|m| match m {
+            AudioMessage::Error(e) => Some(e.as_str()),
+            _ => None,
+        }).collect()
+    }
+
+    fn conversation() -> Vec<f32> {
+        let mut audio = Vec::new();
+        for amplitude in [0.2, 0.6, 0.2, 0.6] {
+            audio.extend(speech(5.0, amplitude));
+            audio.extend(vec![0.0; SR]);
+        }
+        audio
+    }
+
+    #[test]
+    fn transcribes_each_turn_once_with_its_speaker() {
+        let msgs = run(conversation(), true, true);
+        let speakers: Vec<_> = lines(&msgs).into_iter().map(|l| l.1).collect();
+        assert_eq!(speakers, [Some(0), Some(1), Some(0), Some(1)]);
+        assert!(errors(&msgs).is_empty());
+    }
+
+    #[test]
+    fn works_without_diarization_and_reports_interruptions() {
+        // Sin pulsar «Detener», quedarse sin audio es un fallo del dispositivo.
+        let msgs = run(conversation(), false, false);
+        assert!(lines(&msgs).iter().all(|l| l.1.is_none()));
+        assert_eq!(lines(&msgs).len(), 4);
+        assert!(errors(&msgs)[0].contains("interrumpido"));
+    }
+
+    #[test]
+    fn last_words_are_kept_and_noise_ignored() {
+        let msgs = run(speech(2.0, 0.2), true, true);
+        assert_eq!(lines(&msgs).len(), 1);
+        assert!(lines(&run(speech(0.7, 0.2), true, true)).is_empty());
+    }
+
+    #[test]
+    fn embedding_failure_does_not_lose_text() {
+        let msgs = run(speech(3.0, 0.95), true, true);
+        assert_eq!(lines(&msgs)[0].1, None);
+        assert!(msgs.iter().any(|m| matches!(m, AudioMessage::Status(s) if s.contains("saturado"))));
+    }
+
+    #[test]
+    fn early_mistakes_are_corrected() {
+        // La persona 1 dice algo muy breve al principio y luego habla más.
+        let mut audio = speech(6.0, 0.2);
+        for secs in [1.3, 9.0] {
+            audio.extend(vec![0.0; 2 * SR]);
+            audio.extend(speech(secs, 0.6));
+        }
+        let msgs = run(audio, true, true);
+        assert_eq!(lines(&msgs)[1].1, Some(0));
+        assert!(msgs.iter().any(|m| matches!(m, AudioMessage::Speakers(c) if c.iter().all(|c| c.1 == 1))));
+    }
+
+    #[test]
+    fn stop_ends_even_if_the_audio_system_keeps_the_channel_open() {
+        let (tx, rx) = channel();
+        let stop = AtomicBool::new(true);
+        let session = Session {
+            tx, stop: &stop, diarizer: None, next_id: AtomicU64::new(0), max_lag: LAG_WARNING_SECS,
+        };
+        let (audio_tx, audio_rx) = channel();
+        audio_tx.send(speech(3.0, 0.3)).unwrap();
+        let capture = Capture { rx: audio_rx, rate: 16000, channels: 1, guard: Box::new(()) };
+        session.listen("Sala", capture, &mut FakeAsr).unwrap();
+        drop((session, audio_tx));
+        assert_eq!(lines(&rx.iter().collect::<Vec<_>>()).len(), 1);
+    }
+
+    #[test]
+    fn stop_closes_the_capture_and_slow_machines_are_warned() {
+        // La captura solo termina cuando se suelta `guard`, que tiene el emisor.
+        let (tx, rx) = channel();
+        let stop = AtomicBool::new(false);
+        let session = Session { tx, stop: &stop, diarizer: None, next_id: AtomicU64::new(0), max_lag: -1000.0 };
+        let open = |_: &InterlocutorProfile| {
+            let (tx, rx) = channel();
+            tx.send(speech(5.0, 0.2))?;
+            tx.send(vec![0.0; 2 * SR])?;
+            Ok(Capture { rx, rate: 16000, channels: 1, guard: Box::new(tx) })
+        };
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(400));
+                stop.store(true, Ordering::SeqCst);
+            });
+            run_sources(&session, &[profile("Ana")], "", &open, &|| Ok(Box::new(FakeAsr)));
         });
+        drop(session);
+        let msgs: Vec<_> = rx.iter().collect();
+        assert_eq!(lines(&msgs).len(), 1);
+        assert!(errors(&msgs).is_empty());
+        assert!(msgs.iter().any(|m| matches!(m, AudioMessage::Status(s) if s.contains("por detrás"))));
     }
 
-    while !stop_signal.load(Ordering::SeqCst) {
-        thread::sleep(std::time::Duration::from_millis(50));
+    fn start(dir: &Path, diarize: bool) -> Receiver<AudioMessage> {
+        let (tx, rx) = channel();
+        let _ = audio_thread_main(
+            dir, "test", tx, Arc::new(AtomicBool::new(true)), vec![profile("Ana")],
+            LanguageConfig::default(), DiarizeConfig { enabled: diarize, ..Default::default() },
+        );
+        rx
     }
 
-    tx_ui.send(AudioMessage::Status("Captura finalizada.".to_string()))?;
-    Ok(())
-}
+    #[test]
+    fn full_session_with_real_engines() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::copy(fixtures.join("ggml-test-tiny.bin"), dir.path().join("ggml-test.bin")).unwrap();
+        std::fs::copy(fixtures.join("embed_time_first.onnx"), dir.path().join(models::SPEAKER_MODEL_FILE)).unwrap();
 
-fn run_single_stream(
-    profile: InterlocutorProfile,
-    model_path: String,
-    tx_ui: UiSender,
-    stop_signal: Arc<AtomicBool>,
-    lang_config: LanguageConfig,
-    diarize_engine: Option<Arc<Mutex<DiarizeEngine>>>,
-    diarize_threshold: f32,
-) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    return run_single_stream_linux(
-        profile, model_path, tx_ui, stop_signal, lang_config,
-        diarize_engine, diarize_threshold,
-    );
+        // El perfil no tiene dispositivo: error de esa fuente, pero la sesión acaba bien.
+        let msgs: Vec<_> = start(dir.path(), true).iter().collect();
+        assert!(errors(&msgs)[0].contains("nombre técnico"));
+        assert!(matches!(msgs.last(), Some(AudioMessage::Finished)));
 
-    #[cfg(not(target_os = "linux"))]
-    run_single_stream_cpal(
-        profile, model_path, tx_ui, stop_signal, lang_config,
-        diarize_engine, diarize_threshold,
-    )
-}
+        // Modelo de voces corrupto: se avisa y se transcribe sin hablantes.
+        std::fs::write(dir.path().join(models::SPEAKER_MODEL_FILE), "x").unwrap();
+        let msgs: Vec<_> = start(dir.path(), true).iter().collect();
+        assert!(errors(&msgs)[0].contains("sin identificar"));
 
-// ── Captura Linux (parecord / PipeWire) ───────────────────────────────────
-
-#[cfg(target_os = "linux")]
-fn run_single_stream_linux(
-    profile: InterlocutorProfile,
-    model_path: String,
-    tx_ui: UiSender,
-    stop_signal: Arc<AtomicBool>,
-    lang_config: LanguageConfig,
-    diarize_engine: Option<Arc<Mutex<DiarizeEngine>>>,
-    diarize_threshold: f32,
-) -> Result<()> {
-    use std::process::Stdio;
-    use std::io::Read;
-
-    let mut ctx_params = whisper_rs::WhisperContextParameters::default();
-    ctx_params.use_gpu = true;   // Usa GPU si el binario fue compilado con CUDA/Metal/OpenCL
-    let ctx = WhisperContext::new_with_params(&model_path, ctx_params)
-        .map_err(|e| anyhow!("Error cargando modelo: {:?}", e))?;
-    let mut state = ctx.create_state()
-        .map_err(|e| anyhow!("Error creando estado: {:?}", e))?;
-
-    let mut clusterer = diarize_engine.as_ref().map(|_| IncrementalClusterer::new(diarize_threshold));
-
-    let device_name = profile.technical_name
-        .ok_or_else(|| anyhow!("Dispositivo sin nombre técnico. Recarga la aplicación."))?;
-
-    let check = Command::new("pactl").args(&["list", "sources", "short"]).output()?;
-    let sources = String::from_utf8_lossy(&check.stdout);
-    if !sources.contains(&device_name) {
-        return Err(anyhow!(
-            "Dispositivo '{}' no encontrado.\n\nDispositivos disponibles:\n{}",
-            device_name, sources
-        ));
+        std::fs::write(dir.path().join("ggml-test.bin"), "x").unwrap();
+        assert!(!start(dir.path(), false).iter().any(|m| matches!(m, AudioMessage::Finished)));
     }
-
-    let source_icon = match profile.source_type { SourceType::Input => "🎤", SourceType::Output => "🔊" };
-    let diarize_tag = if diarize_engine.is_some() { " [diarización ON]" } else { "" };
-    tx_ui.send(AudioMessage::Status(format!(
-        "{} {} - {} (16kHz mono) [{}→{}]{}",
-        source_icon, profile.name, device_name,
-        lang_config.source_label(), lang_config.dest_label(), diarize_tag,
-    )))?;
-
-    let mut child = Command::new("parecord")
-        .args(&["--device", &device_name, "--rate", "16000",
-                "--channels", "1", "--format", "s16le", "--raw"])
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| anyhow!("Error iniciando parecord: {:?}. ¿Está instalado?", e))?;
-
-    let mut stdout = child.stdout.take()
-        .ok_or_else(|| anyhow!("No se pudo obtener stdout de parecord"))?;
-
-    let mut accumulated: Vec<f32> = Vec::new();
-    let target = (WHISPER_SAMPLE_RATE * CHUNK_DURATION_SECS) as usize;
-    let mut buf = vec![0u8; 4096];
-
-    loop {
-        if stop_signal.load(Ordering::SeqCst) { let _ = child.kill(); break; }
-
-        match stdout.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                for chunk in buf[..n].chunks_exact(2) {
-                    let s = i16::from_le_bytes([chunk[0], chunk[1]]);
-                    accumulated.push(s as f32 / 32768.0);
-                }
-                if accumulated.len() >= target {
-                    process_and_send(
-                        &accumulated[..target], &mut state, &lang_config,
-                        &profile.name, &tx_ui,
-                        diarize_engine.as_ref(), clusterer.as_mut(),
-                    )?;
-                    let overlap = target * 3 / 10;
-                    accumulated = accumulated.split_off(accumulated.len().saturating_sub(overlap));
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(e) => return Err(anyhow!("Error leyendo audio: {:?}", e)),
-        }
-    }
-
-    Ok(())
-}
-
-// ── Captura multiplataforma (cpal / WASAPI / CoreAudio) ───────────────────
-
-#[cfg(not(target_os = "linux"))]
-fn run_single_stream_cpal(
-    profile: InterlocutorProfile,
-    model_path: String,
-    tx_ui: UiSender,
-    stop_signal: Arc<AtomicBool>,
-    lang_config: LanguageConfig,
-    diarize_engine: Option<Arc<Mutex<DiarizeEngine>>>,
-    diarize_threshold: f32,
-) -> Result<()> {
-    let host = cpal::default_host();
-
-    let mut ctx_params = whisper_rs::WhisperContextParameters::default();
-    ctx_params.use_gpu = true;   // Usa GPU si el binario fue compilado con CUDA/Metal/OpenCL
-    let ctx = WhisperContext::new_with_params(&model_path, ctx_params)
-        .map_err(|e| anyhow!("Error cargando modelo: {:?}", e))?;
-    let mut state = ctx.create_state()
-        .map_err(|e| anyhow!("Error creando estado: {:?}", e))?;
-
-    let mut clusterer = diarize_engine.as_ref().map(|_| IncrementalClusterer::new(diarize_threshold));
-
-    let tech_name = profile.technical_name.clone()
-        .ok_or_else(|| anyhow!(
-            "Dispositivo sin nombre técnico. Reconfigura el perfil en Ajustes."
-        ))?;
-
-    let device = host.input_devices()?
-        .find(|d| {
-            d.description()
-                .map(|desc| desc.name() == tech_name.as_str())
-                .unwrap_or(false)
-        })
-        .ok_or_else(|| anyhow!(
-            "Dispositivo '{}' no encontrado.\n\
-             • Windows: comprueba que el dispositivo sigue conectado.\n\
-             • Para captura de sistema: activa 'Stereo Mix' en el panel de sonido.",
-            tech_name
-        ))?;
-
-    let config = device.default_input_config()?;
-    let sample_rate = u32::from(config.sample_rate());
-    let channels = config.channels() as usize;
-
-    let source_icon = match profile.source_type { SourceType::Input => "🎤", SourceType::Output => "🔊" };
-    let diarize_tag = if diarize_engine.is_some() { " [diarización ON]" } else { "" };
-    tx_ui.send(AudioMessage::Status(format!(
-        "{} {} - {} ({}Hz, {}ch) [{}→{}]{}",
-        source_icon, profile.name, tech_name,
-        sample_rate, channels,
-        lang_config.source_label(), lang_config.dest_label(), diarize_tag,
-    )))?;
-
-    let (audio_tx, audio_rx) = std::sync::mpsc::channel::<Vec<f32>>();
-    let name_cb = profile.name.clone();
-
-    let stream = device.build_input_stream(
-        &config.into(),
-        move |data: &[f32], _: &cpal::InputCallbackInfo| {
-            let _ = audio_tx.send(data.to_vec());
-        },
-        move |err| eprintln!("Error en stream [{}]: {}", name_cb, err),
-        None,
-    )?;
-    stream.play()?;
-
-    let mut accumulated: Vec<f32> = Vec::new();
-    let target = (sample_rate * CHUNK_DURATION_SECS) as usize;
-
-    loop {
-        if stop_signal.load(Ordering::SeqCst) { break; }
-
-        match audio_rx.recv_timeout(std::time::Duration::from_millis(100)) {
-            Ok(buf) => {
-                let mono = if channels > 1 { to_mono(&buf, channels) } else { buf };
-                accumulated.extend_from_slice(&mono);
-
-                if accumulated.len() >= target {
-                    let audio = if sample_rate != WHISPER_SAMPLE_RATE {
-                        resample(&accumulated[..target], sample_rate, WHISPER_SAMPLE_RATE)
-                    } else {
-                        accumulated[..target].to_vec()
-                    };
-
-                    process_and_send(
-                        &audio, &mut state, &lang_config,
-                        &profile.name, &tx_ui,
-                        diarize_engine.as_ref(), clusterer.as_mut(),
-                    )?;
-
-                    let overlap = target * 3 / 10;
-                    accumulated = accumulated.split_off(accumulated.len().saturating_sub(overlap));
-                }
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-        }
-    }
-
-    Ok(())
-}
-
-// ── Helpers de audio compartidos ──────────────────────────────────────────
-
-/// Normaliza, comprueba silencio, transcribe y diariza (si disponible).
-fn process_and_send(
-    audio: &[f32],
-    state: &mut whisper_rs::WhisperState,
-    lang_config: &LanguageConfig,
-    name: &str,
-    tx_ui: &UiSender,
-    diarize_engine: Option<&Arc<Mutex<DiarizeEngine>>>,
-    clusterer: Option<&mut IncrementalClusterer>,
-) -> Result<()> {
-    let normalized = normalize_audio(audio);
-    if calculate_rms(&normalized) < SILENCE_THRESHOLD {
-        return Ok(());
-    }
-
-    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-    params.set_language(lang_config.source_lang);
-    params.set_translate(lang_config.translate_to_english);
-    params.set_print_special(false);
-    params.set_print_progress(false);
-    params.set_print_realtime(false);
-    params.set_print_timestamps(false);
-    params.set_suppress_blank(true);
-    params.set_suppress_nst(true);
-    params.set_no_speech_thold(0.6);
-
-    if let Ok(_) = state.full(params, &normalized) {
-        let n = state.full_n_segments();
-        if n > 0 {
-            let mut text = String::new();
-            for i in 0..n {
-                if let Some(seg) = state.get_segment(i) {
-                    let t = seg.to_string().trim().to_string();
-                    if !t.is_empty() && t.len() > 1 {
-                        text.push_str(&t);
-                        text.push(' ');
-                    }
-                }
-            }
-            let trimmed = text.trim().to_string();
-            if !trimmed.is_empty() {
-                // Diarización en tiempo real: extraer embedding + asignar speaker
-                let speaker_id = match (diarize_engine, clusterer) {
-                    (Some(engine_arc), Some(clust)) => {
-                        engine_arc.lock().ok()
-                            .and_then(|mut engine| engine.extract_embedding(&normalized).ok())
-                            .map(|emb| clust.assign(&emb))
-                    }
-                    _ => None,
-                };
-
-                tx_ui.send(AudioMessage::Transcription {
-                    text: trimmed,
-                    name: name.to_string(),
-                    speaker_id,
-                })?;
-            }
-        }
-    }
-
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn to_mono(buf: &[f32], channels: usize) -> Vec<f32> {
-    buf.chunks(channels)
-        .map(|f| f.iter().sum::<f32>() / channels as f32)
-        .collect()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
-    let ratio = to as f64 / from as f64;
-    let len = (input.len() as f64 * ratio) as usize;
-    (0..len).map(|i| {
-        let src = i as f64 / ratio;
-        let idx = src as usize;
-        let frac = (src - idx as f64) as f32;
-        let a = input.get(idx).copied().unwrap_or(0.0);
-        let b = input.get(idx + 1).copied().unwrap_or(0.0);
-        a + (b - a) * frac
-    }).collect()
-}
-
-fn normalize_audio(input: &[f32]) -> Vec<f32> {
-    let max = input.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
-    if max < 0.0001 { return input.to_vec(); }
-    input.iter().map(|&s| s * (0.95 / max)).collect()
-}
-
-fn calculate_rms(audio: &[f32]) -> f32 {
-    let sum: f32 = audio.iter().map(|&s| s * s).sum();
-    (sum / audio.len() as f32).sqrt()
-}
-
-// ── Descarga del modelo ────────────────────────────────────────────────────
-
-pub async fn download_whisper_model(model_name: &str) -> Result<String> {
-    let models_dir = Path::new("models");
-    let model_file = format!("ggml-{}.bin", model_name);
-    let model_path = models_dir.join(&model_file);
-
-    if !models_dir.exists() {
-        std::fs::create_dir_all(models_dir)?;
-    }
-
-    if model_path.exists() {
-        return Ok(model_path.to_string_lossy().to_string());
-    }
-
-    let url = format!(
-        "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{}",
-        model_file
-    );
-
-    println!("📥 Descargando modelo '{}'...", model_name);
-
-    let client = Client::new();
-    let response = client.get(&url).send().await?;
-
-    if !response.status().is_success() {
-        anyhow::bail!("Error al descargar: HTTP {}", response.status());
-    }
-
-    let total = response.content_length().unwrap_or(0);
-    let mut downloaded: u64 = 0;
-    let mut file = std::fs::File::create(&model_path)?;
-    let mut stream = response.bytes_stream();
-
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        file.write_all(&chunk)?;
-        downloaded += chunk.len() as u64;
-        if total > 0 {
-            print!("\r   {:.1}% ({}/{} MB)",
-                (downloaded as f64 / total as f64) * 100.0,
-                downloaded / 1_000_000, total / 1_000_000);
-            std::io::stdout().flush()?;
-        }
-    }
-
-    println!("\n✓ Modelo descargado");
-    Ok(model_path.to_string_lossy().to_string())
 }

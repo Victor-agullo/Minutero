@@ -1,0 +1,5 @@
+*.sh text eol=lf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+tests/fixtures/*.bin binary
+tests/fixtures/*.onnx binary

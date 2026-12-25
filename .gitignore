@@ -7,5 +7,4 @@
 .vscode
 .env
 /models
-Cargo.lock
 Minutero.code-workspace
