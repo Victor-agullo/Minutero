@@ -26,7 +26,16 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install ffmpeg
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --lib --test program --locked
+      # Si falla, el motivo se muestra también en el resumen de la ejecución.
+      - name: Tests
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --lib --test program --locked --no-fail-fast 2>&1 | tee tests.log && exit 0
+          detail=$(grep -aE '^error|LNK[0-9]+|panicked at|FAILED|exit code|test result' -A6 tests.log | cut -c1-400 | tail -c 20000)
+          detail=${detail//'%'/'%25'}; detail=${detail//$'\r'/}
+          echo "::error title=Tests en $RUNNER_OS::${detail//$'\n'/'%0A'}"
+          exit 1
 
   coverage:
     runs-on: ubuntu-24.04
