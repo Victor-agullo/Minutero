@@ -100,6 +100,11 @@ enum ModelsMove {
     Done(Result<()>),
 }
 
+/// Nombre para los lectores de pantalla de un control sin texto propio al lado.
+fn name_control(control: &egui::Response, name: &str) {
+    control.ctx.accesskit_node_builder(control.id, |node| node.set_label(name));
+}
+
 /// Espacio bajo los textos para los botones que van al final de la pestaña.
 fn text_area_height(ui: &egui::Ui) -> f32 {
     let footer = ui.spacing().interact_size.y + 2.0 * ui.spacing().item_spacing.y;
@@ -287,7 +292,7 @@ impl eframe::App for TranscriptorApp {
         self.poll_messages();
 
         // egui 0.34: Panel::top/central + show_inside(ui) en lugar de TopBottomPanel + show(ctx)
-        egui::Panel::top("top_panel").show_inside(ui, |ui| {
+        egui::Panel::top("top_panel").show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.current_view, View::Transcription, "🎤 Transcripción");
                 ui.selectable_value(&mut self.current_view, View::Video, "🎬 Vídeo");
@@ -303,7 +308,7 @@ impl eframe::App for TranscriptorApp {
             });
         });
 
-        egui::CentralPanel::default().show_inside(ui, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             match self.current_view {
                 View::Transcription => self.transcriber_ui(ui),
                 View::Video => self.video_ui(ui),
@@ -498,6 +503,7 @@ impl TranscriptorApp {
         ui.add_enabled_ui(!busy, |ui| {
             ui.horizontal(|ui| {
                 let field = ui.add(egui::TextEdit::singleline(&mut self.models_edit).desired_width(420.0));
+                name_control(&field, "Carpeta de los modelos");
                 if field.lost_focus() {
                     self.set_models_dir(&self.models_edit.clone());
                 }
@@ -762,7 +768,7 @@ impl TranscriptorApp {
     }
 
     fn model_combo(&mut self, ui: &mut egui::Ui, id: &str) {
-        egui::ComboBox::from_id_salt(id)
+        let combo = egui::ComboBox::from_id_salt(id)
             .selected_text(&self.model_name)
             .width(180.0)
             .show_ui(ui, |ui| {
@@ -770,6 +776,7 @@ impl TranscriptorApp {
                     ui.selectable_value(&mut self.model_name, name.into(), label);
                 }
             });
+        name_control(&combo.response, "Modelo Whisper");
     }
 
     /// Nombres de los hablantes detectados, editables. Devuelve si se acaba de editar alguno.
@@ -785,6 +792,7 @@ impl TranscriptorApp {
                         .desired_width(100.0)
                         .hint_text(format!("Speaker {}", sp.id + 1)),
                 );
+                name_control(&field, &format!("Nombre del hablante {}", sp.id + 1));
                 if field.changed() {
                     sp.recognized = false;
                 }
@@ -1073,7 +1081,7 @@ impl TranscriptorApp {
         }
 
         // Borde
-        painter.rect_stroke(rect, 3.0, egui::Stroke::new(1.0, egui::Color32::from_gray(80)), egui::StrokeKind::Outside);
+        painter.rect_stroke(rect, 3.0, egui::Stroke::new(1.0_f32, egui::Color32::from_gray(80)), egui::StrokeKind::Outside);
     }
 
     fn start_video_transcription(&mut self) {
@@ -1208,8 +1216,9 @@ impl TranscriptorApp {
              Guarda una huella numérica, nunca audio, cifrada y accesible solo con la contraseña de este equipo.\n\
              Es un dato biométrico: informa a las personas y pide su consentimiento antes de activarlo.");
         ui.horizontal(|ui| {
-            ui.label("Borrar una huella si no se vuelve a oír esa voz en");
-            let days = ui.add(egui::Slider::new(&mut self.settings.voice_days, 1..=MAX_VOICE_DAYS).suffix(" días"));
+            let label = ui.label("Borrar una huella si no se vuelve a oír esa voz en");
+            let days = ui.add(egui::Slider::new(&mut self.settings.voice_days, 1..=MAX_VOICE_DAYS).suffix(" días"))
+                .labelled_by(label.id);
             if days.drag_stopped() || (days.changed() && !days.dragged()) {
                 self.voice_memory.set_days(self.settings.voice_days);
                 self.save_settings();
@@ -1218,11 +1227,12 @@ impl TranscriptorApp {
 
         ui.add_enabled_ui(!self.voice_memory.is_busy(), |ui| {
             ui.horizontal(|ui| {
-                ui.add(
+                let field = ui.add(
                     egui::TextEdit::singleline(&mut self.voice_memory.query)
                         .desired_width(160.0)
                         .hint_text("Nombre"),
                 );
+                name_control(&field, "Nombre de la voz");
                 let label = if self.voice_memory.query.trim().is_empty() {
                     "Borrar todas las huellas de voz"
                 } else {
@@ -1263,11 +1273,12 @@ impl TranscriptorApp {
         let model = llm::model(&self.settings.summary_model);
         ui.horizontal(|ui| {
             ui.label("Modelo:");
-            egui::ComboBox::from_id_salt("llm").selected_text(model.label).width(240.0).show_ui(ui, |ui| {
+            let combo = egui::ComboBox::from_id_salt("llm").selected_text(model.label).width(240.0).show_ui(ui, |ui| {
                 for m in &llm::MODELS {
                     ui.selectable_value(&mut self.settings.summary_model, m.id.into(), m.label);
                 }
             });
+            name_control(&combo.response, "Modelo de resumen");
         });
         let model = llm::model(&self.settings.summary_model);
         let downloaded = llm::is_downloaded(&self.env.data_dir(), &self.env.models_dir(), model);
@@ -1321,7 +1332,7 @@ impl TranscriptorApp {
         ui.add_enabled_ui(!self.is_running, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Idioma original:");
-                egui::ComboBox::from_id_salt("lang_source")
+                let combo = egui::ComboBox::from_id_salt("lang_source")
                     .selected_text(self.lang_config.source_label())
                     .width(160.0)
                     .show_ui(ui, |ui| {
@@ -1329,11 +1340,12 @@ impl TranscriptorApp {
                             ui.selectable_value(&mut self.lang_config.source_lang, *code, *label);
                         }
                     });
+                name_control(&combo.response, "Idioma original");
 
                 ui.add_space(16.0);
 
                 ui.label("Idioma destino:");
-                egui::ComboBox::from_id_salt("lang_dest")
+                let combo = egui::ComboBox::from_id_salt("lang_dest")
                     .selected_text(self.lang_config.dest_label())
                     .width(200.0)
                     .show_ui(ui, |ui| {
@@ -1348,6 +1360,7 @@ impl TranscriptorApp {
                             "English (traducir)",
                         );
                     });
+                name_control(&combo.response, "Idioma destino");
             });
 
             ui.label(
@@ -1397,12 +1410,13 @@ impl TranscriptorApp {
                     }
                     DiarizeMode::Manual => {
                         ui.horizontal(|ui| {
-                            ui.label("Nº de hablantes:");
+                            let label = ui.label("Nº de hablantes:");
                             ui.add(
                                 egui::DragValue::new(&mut self.diarize_config.num_speakers)
                                     .range(2..=10)
                                     .speed(0.1),
-                            );
+                            )
+                            .labelled_by(label.id);
                         });
                     }
                 }
@@ -1477,7 +1491,8 @@ impl TranscriptorApp {
         ui.vertical(|ui| {
             for (idx, profile) in self.interlocutors.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut profile.is_active, "");
+                    let active = ui.checkbox(&mut profile.is_active, "");
+                    name_control(&active, &format!("Usar el interlocutor {}", profile.id));
 
                     let (devices_to_show, icon) = match profile.source_type {
                         SourceType::Input => (input_devices, "🎤"),
@@ -1492,7 +1507,7 @@ impl TranscriptorApp {
                         profile.device_id,
                     );
 
-                    egui::ComboBox::from_id_salt(profile.id)
+                    let combo = egui::ComboBox::from_id_salt(profile.id)
                         .selected_text(device_name)
                         .width(220.0)
                         .show_ui(ui, |ui| {
@@ -1507,12 +1522,14 @@ impl TranscriptorApp {
                                 }
                             }
                         });
+                    name_control(&combo.response, &format!("Dispositivo del interlocutor {}", profile.id));
 
-                    ui.add(
+                    let field = ui.add(
                         egui::TextEdit::singleline(&mut profile.name)
                             .desired_width(130.0)
                             .hint_text(format!("Interlocutor {}", profile.id)),
                     );
+                    name_control(&field, &format!("Nombre del interlocutor {}", profile.id));
 
                     if ui.button("🗑").clicked() {
                         to_remove = Some(idx);
@@ -1533,11 +1550,12 @@ impl TranscriptorApp {
         }
 
         ui.separator();
-        ui.label("Ruta de guardado de minutas (Markdown):");
+        let label = ui.label("Ruta de guardado de minutas (Markdown):");
         ui.add_enabled(
             !self.is_running,
             egui::TextEdit::singleline(&mut self.output_dir).desired_width(300.0),
-        );
+        )
+        .labelled_by(label.id);
     }
 
     fn show_loopback_dialog(&mut self, ctx: &egui::Context) {
@@ -2270,7 +2288,7 @@ mod tests {
     #[test]
     fn every_icon_exists_in_the_font() {
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(Default::default(), |_| ());
+        ctx.run_ui(Default::default(), |_| ()).textures_delta.clear();
         let mut missing = Vec::new();
         for file in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("src")).unwrap() {
             let path = file.unwrap().path();

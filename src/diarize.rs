@@ -8,11 +8,13 @@
 
 use anyhow::{Result, anyhow};
 use ndarray::{Array2, Axis};
+use ort::environment::Environment;
 use ort::session::{Session, builder::GraphOptimizationLevel};
 use ort::value::Tensor;
 use rustfft::{Fft, FftPlanner, num_complex::Complex};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::LazyLock;
 use std::sync::Arc;
 
 use crate::asr::Word;
@@ -122,12 +124,16 @@ pub trait Embedder: Send {
     fn embed(&mut self, audio: &[f32]) -> Result<Vec<f32>>;
 }
 
+/// ONNX Runtime solo admite un entorno por proceso, así que se comparte y no se cierra nunca.
+static ONNX: LazyLock<Result<Environment, String>> =
+    LazyLock::new(|| ort::init().build().map_err(|e| e.to_string()));
+
 /// Carga un modelo ONNX para la CPU.
 pub fn load_onnx(path: &Path) -> Result<Session> {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     crate::glibc_compat::link();
     let err = |e: &dyn std::fmt::Debug| anyhow!("Error cargando {}: {e:?}", path.display());
-    Session::builder()
+    Session::builder(ONNX.as_ref().map_err(|e| err(e))?)
         .map_err(|e| err(&e))?
         .with_optimization_level(GraphOptimizationLevel::Level3)
         .map_err(|e| err(&e))?

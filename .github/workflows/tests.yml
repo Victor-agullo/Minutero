@@ -32,7 +32,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # Versión fija: cada Rust cuenta las líneas de otra manera y el 100 % dejaría de cumplirse
+      # sin haber tocado el código.
+      - uses: dtolnay/rust-toolchain@1.96.0
         with:
           components: llvm-tools
       - uses: taiki-e/install-action@cargo-llvm-cov
