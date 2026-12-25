@@ -85,7 +85,7 @@ pub fn audio_thread_main(
         max_lag: LAG_WARNING_SECS,
     };
     let details = format!(
-        "[{}→{}]{}", lang.source_label(), lang.dest_label(),
+        "[{} ➡ {}]{}", lang.source_label(), lang.dest_label(),
         if session.diarizer.is_some() { " [hablantes ON]" } else { "" },
     );
     run_sources(&session, &profiles, &details, &capture::open, &|| Ok(Box::new(whisper.session(&lang)?)));
@@ -190,7 +190,7 @@ impl Session<'_> {
                     d.tracker.add(utterance_id, windows)
                 }
                 Err(e) => {
-                    self.tx.send(AudioMessage::Status(format!("⚠️ Hablante no identificado: {e:#}")))?;
+                    self.tx.send(AudioMessage::Status(format!("⚠ Hablante no identificado: {e:#}")))?;
                     vec![]
                 }
             },

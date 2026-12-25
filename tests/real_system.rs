@@ -43,7 +43,7 @@ fn summary_with_the_real_model() {
         None => SummaryTiming::Parallel,
     };
     let began = std::time::Instant::now();
-    let mut job = SummaryJob::start(data.into(), model, timing, "en español".into(), &TURNS);
+    let mut job = SummaryJob::start((&data).into(), std::path::Path::new(&data).join("models"), model, timing, "en español".into(), &TURNS);
     job.send(text);
     job.finish();
     for message in &job.rx {

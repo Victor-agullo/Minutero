@@ -60,8 +60,8 @@ impl LanguageConfig {
             Some("de") => "Deutsch",
             Some("it") => "Italiano",
             Some("pt") => "Português",
-            Some("zh") => "中文",
-            Some("ja") => "日本語",
+            Some("zh") => "Chino",
+            Some("ja") => "Japonés",
             Some(other) => other,
         }
     }
@@ -83,8 +83,8 @@ pub const SOURCE_LANGUAGES: &[(&str, Option<&'static str>)] = &[
     ("Deutsch",         Some("de")),
     ("Italiano",        Some("it")),
     ("Português",       Some("pt")),
-    ("中文",            Some("zh")),
-    ("日本語",          Some("ja")),
+    ("Chino",           Some("zh")),
+    ("Japonés",         Some("ja")),
 ];
 
 // ── Configuración de diarización ──────────────────────────────────────────

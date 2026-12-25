@@ -53,12 +53,16 @@ pub struct SummaryJob {
 }
 
 impl SummaryJob {
-    pub fn start(data: PathBuf, model: &'static LlmModel, timing: SummaryTiming, language: String, turns: &'static Turns) -> Self {
+    /// `data`: carpeta de datos (para el motor). `models`: carpeta de los modelos.
+    pub fn start(
+        data: PathBuf, models: PathBuf, model: &'static LlmModel, timing: SummaryTiming, language: String,
+        turns: &'static Turns,
+    ) -> Self {
         Self::spawn(move |text, tx, stop| {
             let status = |s: String| {
                 let _ = tx.send(SummaryMessage::Status(s));
             };
-            let files = llm::ensure(&data, model, &status, stop)?;
+            let files = llm::ensure(&data, &models, model, &status, stop)?;
             let start = |cpu_only: bool, cancelled: &dyn Fn() -> bool| -> Result<Box<dyn Generator>> {
                 Ok(Box::new(Server::start(&files, cpu_only, cancelled)?))
             };
@@ -526,7 +530,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         llm::tests::install_fake(data.path());
         for timing in [SummaryTiming::Parallel, SummaryTiming::Serial] {
-            let mut job = SummaryJob::start(data.path().into(), &llm::MODELS[0], timing, "en español".into(), &T);
+            let mut job = SummaryJob::start(data.path().into(), data.path().join("models"), &llm::MODELS[0], timing, "en español".into(), &T);
             job.send(text(3));
             job.finish();
             let last = job.rx.iter().last().unwrap();

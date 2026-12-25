@@ -15,7 +15,7 @@ use crate::data::{
     LanguageConfig, LiveLine, SourceType, SpeakerInfo, TimelineEntry, TranscriptSegment,
     View, VideoMessage, SPEAKER_COLORS, SOURCE_LANGUAGES, speaker_names,
 };
-use crate::models::{WHISPER_MODELS, default_whisper_model};
+use crate::models::{self, WHISPER_MODELS, default_whisper_model};
 use crate::paths::Env;
 use crate::settings::{MAX_VOICE_DAYS, Settings, SummaryTiming};
 use crate::summary::{self, SummaryJob, SummaryMessage};
@@ -95,6 +95,17 @@ impl Summary {
     }
 }
 
+enum ModelsMove {
+    Status(String),
+    Done(Result<()>),
+}
+
+/// Espacio bajo los textos para los botones que van al final de la pestaña.
+fn text_area_height(ui: &egui::Ui) -> f32 {
+    let footer = ui.spacing().interact_size.y + 2.0 * ui.spacing().item_spacing.y;
+    (ui.available_height() - footer).max(80.0)
+}
+
 fn append(path: &Path, text: &str) -> std::io::Result<()> {
     use std::io::Write;
     std::fs::OpenOptions::new().append(true).open(path)?.write_all(text.as_bytes())
@@ -108,6 +119,16 @@ pub struct TranscriptorApp {
     pub env: Env,
     /// Diálogo para elegir archivo (sustituible en las pruebas).
     pub pick_file: fn() -> Option<PathBuf>,
+    pub pick_folder: fn() -> Option<PathBuf>,
+
+    // ── Carpeta de modelos ─────────────────────────────────────────────────
+    /// Texto del cuadro; se aplica al terminar de editarlo.
+    models_edit: String,
+    models_status: String,
+    /// Carpeta anterior, si aún quedan modelos en ella.
+    old_models_dir: Option<PathBuf>,
+    /// Traslado de modelos en marcha.
+    models_move: Option<Receiver<ModelsMove>>,
 
     // ── Transcripción en tiempo real ───────────────────────────────────────
     pub live_lines: Vec<LiveLine>,
@@ -171,9 +192,10 @@ impl Default for TranscriptorApp {
 }
 
 impl TranscriptorApp {
-    pub fn new(env: Env, inputs: Vec<DeviceInfo>, outputs: Vec<DeviceInfo>) -> Self {
+    pub fn new(mut env: Env, inputs: Vec<DeviceInfo>, outputs: Vec<DeviceInfo>) -> Self {
         let data = env.data_dir();
         let settings = Settings::load(&data);
+        env.custom_models = settings.models_dir.clone();
         let mut app = Self {
             voice_memory: VoiceMemory::new(system_book(&data), system_password, settings.voice_days),
             settings,
@@ -185,6 +207,11 @@ impl TranscriptorApp {
             llm_download: Summary::default(),
             current_view: View::Transcription,
             pick_file: pick_media_file,
+            pick_folder: pick_models_folder,
+            models_edit: env.models_dir().to_string_lossy().into_owned(),
+            models_status: String::new(),
+            old_models_dir: None,
+            models_move: None,
             live_lines: Vec::new(),
             status_message: String::from("Presiona 'Iniciar Captura' para comenzar."),
             model_name: default_whisper_model(&env.models_dir()),
@@ -224,6 +251,17 @@ impl TranscriptorApp {
     }
 }
 
+fn pick_models_folder() -> Option<PathBuf> {
+    rfd::FileDialog::new().pick_folder()
+}
+
+/// Comprueba que se puede escribir en la carpeta.
+fn check_writable(dir: &Path) -> std::io::Result<()> {
+    let probe = dir.join(format!(".transcriptor-{}", std::process::id()));
+    std::fs::write(&probe, "")?;
+    std::fs::remove_file(probe)
+}
+
 fn pick_media_file() -> Option<PathBuf> {
     rfd::FileDialog::new()
         // Filtros separados: en Linux/GTK un único grupo con muchas
@@ -251,9 +289,9 @@ impl eframe::App for TranscriptorApp {
         // egui 0.34: Panel::top/central + show_inside(ui) en lugar de TopBottomPanel + show(ctx)
         egui::Panel::top("top_panel").show_inside(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut self.current_view, View::Transcription, "🎙 Transcripción");
+                ui.selectable_value(&mut self.current_view, View::Transcription, "🎤 Transcripción");
                 ui.selectable_value(&mut self.current_view, View::Video, "🎬 Vídeo");
-                ui.selectable_value(&mut self.current_view, View::Settings, "⚙️ Configuración");
+                ui.selectable_value(&mut self.current_view, View::Settings, "⚙ Configuración");
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(10.0);
@@ -279,7 +317,9 @@ impl eframe::App for TranscriptorApp {
 
         // Mientras hay trabajo en marcha se consulta periódicamente; en reposo
         // solo se redibuja al interactuar.
-        if self.is_running || self.video_is_running || self.voice_memory.is_busy() || self.is_summarizing() {
+        if self.is_running || self.video_is_running || self.voice_memory.is_busy() || self.is_summarizing()
+            || self.models_move.is_some()
+        {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         } else if self.voice_memory.voices.is_some() {
             // Para bloquear las huellas a su hora aunque nadie toque la ventana.
@@ -383,6 +423,104 @@ impl TranscriptorApp {
 
         self.poll_voices();
         self.poll_summaries();
+        self.poll_models_move();
+    }
+
+    // ── Carpeta de modelos ────────────────────────────────────────────────
+
+    /// Motivo por el que no se pueden usar los modelos ahora, si lo hay.
+    fn models_problem(&self) -> Option<String> {
+        if self.models_move.is_some() {
+            return Some("❌ Espera a que terminen de moverse los modelos.".into());
+        }
+        // Con el disco desconectado no se debe descargar todo otra vez en otro sitio.
+        let dir = self.env.custom_models.as_ref().filter(|d| !d.is_dir())?;
+        Some(format!("❌ No se encuentra la carpeta de modelos {}. ¿Está conectado el disco?", dir.display()))
+    }
+
+    /// Cambia la carpeta de modelos. Vacío: la de por defecto.
+    fn set_models_dir(&mut self, text: &str) {
+        let old = self.env.models_dir();
+        let custom = Some(PathBuf::from(text.trim())).filter(|d| !d.as_os_str().is_empty());
+        let new = custom.clone().unwrap_or_else(|| self.env.default_models_dir());
+        if new != old {
+            let usable = if new.is_absolute() {
+                std::fs::create_dir_all(&new).and_then(|()| check_writable(&new)).map_err(|e| e.to_string())
+            } else {
+                Err("escribe la ruta completa".into())
+            };
+            match usable {
+                Ok(()) => {
+                    self.env.custom_models = custom.clone();
+                    self.settings.models_dir = custom;
+                    self.save_settings();
+                    self.models_status = "✅ Los modelos se buscarán y descargarán aquí.".into();
+                    self.old_models_dir = Some(old).filter(|d| !models::downloaded(d).is_empty());
+                }
+                Err(e) => self.models_status = format!("❌ No se puede usar {}: {e}", new.display()),
+            }
+        }
+        self.models_edit = self.env.models_dir().to_string_lossy().into_owned();
+    }
+
+    fn start_models_move(&mut self, from: PathBuf) {
+        let (tx, rx) = channel();
+        let to = self.env.models_dir();
+        self.models_move = Some(rx);
+        thread::spawn(move || {
+            let result = models::move_all(&from, &to, &|s| {
+                let _ = tx.send(ModelsMove::Status(s));
+            });
+            let _ = tx.send(ModelsMove::Done(result));
+        });
+    }
+
+    fn poll_models_move(&mut self) {
+        while let Some(message) = self.models_move.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            match message {
+                ModelsMove::Status(s) => self.models_status = format!("⏳ {s} No cierres el programa."),
+                ModelsMove::Done(result) => {
+                    self.models_move = None;
+                    self.old_models_dir = self.old_models_dir.take().filter(|d| !models::downloaded(d).is_empty());
+                    self.models_status = match result {
+                        Ok(()) => "✅ Modelos movidos.".into(),
+                        Err(e) => format!("❌ {e:#}"),
+                    };
+                }
+            }
+        }
+    }
+
+    fn models_settings_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("💾 Carpeta de los modelos").strong());
+        ui.add_space(4.0);
+        let busy = self.is_running || self.video_is_running || self.is_summarizing() || self.models_move.is_some();
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.horizontal(|ui| {
+                let field = ui.add(egui::TextEdit::singleline(&mut self.models_edit).desired_width(420.0));
+                if field.lost_focus() {
+                    self.set_models_dir(&self.models_edit.clone());
+                }
+                if ui.button("📂 Elegir carpeta").clicked() && let Some(dir) = (self.pick_folder)() {
+                    self.set_models_dir(&dir.to_string_lossy());
+                }
+                if self.settings.models_dir.is_some() && ui.button("Usar la de por defecto").clicked() {
+                    self.set_models_dir("");
+                }
+            });
+            if let Some(old) = self.old_models_dir.clone() {
+                let gb = models::downloaded(&old).iter().map(|f| f.1).sum::<u64>() as f64 / 1e9;
+                ui.label(format!("En la carpeta anterior ({}) quedan {gb:.1} GB de modelos.", old.display()));
+                if ui.button("Moverlos a la carpeta nueva").clicked() {
+                    self.start_models_move(old);
+                }
+            }
+        });
+        let gb = models::downloaded(&self.env.models_dir()).iter().map(|f| f.1).sum::<u64>() as f64 / 1e9;
+        Self::hint(ui, &format!("Aquí se guardan y se buscan todos los modelos. Ahora ocupan {gb:.1} GB."));
+        if !self.models_status.is_empty() {
+            ui.label(&self.models_status);
+        }
     }
 
     fn poll_voices(&mut self) {
@@ -448,7 +586,7 @@ impl TranscriptorApp {
 
     fn new_summary_job(&self) -> SummaryJob {
         SummaryJob::start(
-            self.env.data_dir(), llm::model(&self.settings.summary_model), self.settings.summary_timing,
+            self.env.data_dir(), self.env.models_dir(), llm::model(&self.settings.summary_model), self.settings.summary_timing,
             summary::language(&self.lang_config), &TURNS,
         )
     }
@@ -546,6 +684,11 @@ impl TranscriptorApp {
             return;
         }
 
+        if let Some(problem) = self.models_problem() {
+            self.status_message = problem;
+            return;
+        }
+
         let (tx, rx) = channel::<AudioMessage>();
         self.ui_rx = Some(rx);
 
@@ -614,7 +757,7 @@ impl TranscriptorApp {
                 self.rt_summary.minute = Some(path);
                 message
             }
-            Err(e) => format!("⚠️ Captura detenida. Error al guardar minuta: {e:?}"),
+            Err(e) => format!("⚠ Captura detenida. Error al guardar minuta: {e:?}"),
         };
     }
 
@@ -636,7 +779,7 @@ impl TranscriptorApp {
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("Hablantes:").strong());
             for sp in speakers {
-                ui.colored_label(Self::speaker_color_egui(sp.color), "●");
+                ui.colored_label(Self::speaker_color_egui(sp.color), "⚫");
                 let field = ui.add(
                     egui::TextEdit::singleline(&mut sp.label)
                         .desired_width(100.0)
@@ -656,7 +799,7 @@ impl TranscriptorApp {
     }
 
     fn transcriber_ui(&mut self, ui: &mut egui::Ui) {
-        ui.heading("🎙️ Transcripción en Tiempo Real");
+        ui.heading("🎤 Transcripción en Tiempo Real");
         ui.separator();
 
         ui.horizontal(|ui| {
@@ -702,7 +845,8 @@ impl TranscriptorApp {
         ui.label("📝 Minuta (Interlocutor) Texto:");
 
         egui::ScrollArea::vertical()
-            .max_height(400.0)
+            .auto_shrink(false)
+            .max_height(text_area_height(ui))
             .stick_to_bottom(true)
             .show(ui, |ui| {
                 for line in &self.live_lines {
@@ -715,7 +859,7 @@ impl TranscriptorApp {
                 }
             });
 
-        if ui.button("🗑️ Limpiar").clicked() {
+        if ui.button("🗑 Limpiar").clicked() {
             if self.is_running {
                 self.rt_summary.sent = 0;
             } else {
@@ -840,7 +984,8 @@ impl TranscriptorApp {
         ui.label("📝 Transcripción [HH:MM:SS] (Speaker) texto:");
 
         egui::ScrollArea::vertical()
-            .max_height(320.0)
+            .auto_shrink(false)
+            .max_height(text_area_height(ui))
             .stick_to_bottom(true)
             .show(ui, |ui| {
                 for seg in &self.video_segments {
@@ -865,7 +1010,7 @@ impl TranscriptorApp {
             });
 
         ui.horizontal(|ui| {
-            if ui.button("🗑️ Limpiar").clicked() {
+            if ui.button("🗑 Limpiar").clicked() {
                 if self.video_is_running {
                     self.video_summary.sent = 0;
                 } else {
@@ -936,6 +1081,11 @@ impl TranscriptorApp {
             Some(p) => p.clone(),
             None => return,
         };
+
+        if let Some(problem) = self.models_problem() {
+            self.video_status = problem;
+            return;
+        }
 
         let (tx, rx) = channel::<VideoMessage>();
         self.video_rx = Some(rx);
@@ -1120,7 +1270,7 @@ impl TranscriptorApp {
             });
         });
         let model = llm::model(&self.settings.summary_model);
-        let downloaded = llm::is_downloaded(&self.env.data_dir(), model);
+        let downloaded = llm::is_downloaded(&self.env.data_dir(), &self.env.models_dir(), model);
         ui.label(format!(
             "💾 {}: ocupa {:.1} GB de disco y usa unos {:.1} GB de RAM mientras redacta. \
              Funciona en este equipo: el texto no sale de él.",
@@ -1139,6 +1289,10 @@ impl TranscriptorApp {
                 self.llm_download = Summary::default();
             }
         } else if !downloaded && ui.button("📥 Descargar ahora").clicked() {
+            if let Some(problem) = self.models_problem() {
+                self.llm_download.status = problem;
+                return;
+            }
             let mut job = self.new_summary_job();
             job.finish();
             self.llm_download.job = Some(job);
@@ -1157,7 +1311,7 @@ impl TranscriptorApp {
     }
 
     fn settings_content(&mut self, ui: &mut egui::Ui) {
-        ui.heading("⚙️ Configuración de Interlocutores y Audio");
+        ui.heading("⚙ Configuración de Interlocutores y Audio");
         ui.separator();
 
         // ── Idioma ────────────────────────────────────────────────────────
@@ -1276,6 +1430,10 @@ impl TranscriptorApp {
         ui.add_space(10.0);
         ui.separator();
 
+        self.models_settings_ui(ui);
+        ui.add_space(10.0);
+        ui.separator();
+
         // ── Loopback ──────────────────────────────────────────────────────
         ui.horizontal(|ui| {
             if ui.button("📊 Configurar Captura de Salida").clicked() {
@@ -1285,7 +1443,7 @@ impl TranscriptorApp {
             if n > 0 {
                 ui.colored_label(egui::Color32::GREEN, format!("✅ {} dispositivos loopback", n));
             } else {
-                ui.colored_label(egui::Color32::YELLOW, "⚠️ Sin dispositivos de salida");
+                ui.colored_label(egui::Color32::YELLOW, "⚠ Sin dispositivos de salida");
             }
         });
 
@@ -1300,7 +1458,7 @@ impl TranscriptorApp {
                 }
                 if ui.button("➕ Salida (Loopback)").clicked() {
                     if self.all_output_devices.is_empty() {
-                        self.status_message = "⚠️ Configure dispositivos loopback primero".into();
+                        self.status_message = "⚠ Configure dispositivos loopback primero".into();
                         self.open_loopback_setup();
                     } else {
                         self.add_new_profile(SourceType::Output);
@@ -1369,7 +1527,7 @@ impl TranscriptorApp {
 
         if self.is_running {
             ui.label(
-                egui::RichText::new("⚠️ Detenga la captura para cambiar la configuración.")
+                egui::RichText::new("⚠ Detenga la captura para cambiar la configuración.")
                     .color(egui::Color32::YELLOW),
             );
         }
@@ -1439,7 +1597,7 @@ impl TranscriptorApp {
     fn set_devices(&mut self, inputs: Vec<DeviceInfo>, outputs: Vec<DeviceInfo>) {
         self.show_loopback_setup = outputs.is_empty();
         self.status_message = if outputs.is_empty() {
-            "⚠️ No se detectaron dispositivos loopback".into()
+            "⚠ No se detectaron dispositivos loopback".into()
         } else {
             format!("✅ {} dispositivos loopback detectados", outputs.len())
         };
@@ -1881,7 +2039,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn file_dialog_without_desktop() {
         if std::env::var_os("TRANSCRIPTOR_TEST_DIALOG").is_some() {
-            assert!(pick_media_file().is_none());
+            assert!(pick_media_file().is_none() && pick_models_folder().is_none());
             return;
         }
         let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -2042,6 +2200,99 @@ mod tests {
 
         egui::__run_test_ui(|ui| h.state_mut().summary_settings_ui(ui, false));
         assert!(!h.state().settings.summary);
+    }
+
+    #[test]
+    fn models_folder_can_be_changed_and_its_contents_moved() {
+        let (dir, mut h) = app();
+        let other = tempfile::tempdir().unwrap();
+        let default = dir.path().join("models");
+        std::fs::create_dir(&default).unwrap();
+        std::fs::write(default.join("ggml-small.bin"), "modelo").unwrap();
+        click(&mut h, "Configuración");
+
+        // Escribiéndola a mano.
+        name_field(&h, default.to_str().unwrap()).click();
+        steps(&mut h);
+        h.state_mut().models_edit = "relativa".into();
+        h.key_press(egui::Key::Tab);
+        steps(&mut h);
+        assert!(h.state().models_status.contains("ruta completa"));
+        assert_eq!(h.state().env.models_dir(), default);
+
+        // Con el diálogo.
+        h.state_mut().pick_folder = || None;
+        click(&mut h, "Elegir carpeta");
+        h.state_mut().pick_folder = || Some("también relativa".into());
+        click(&mut h, "Elegir carpeta");
+        assert_eq!(h.state().env.models_dir(), default);
+        h.state_mut().set_models_dir(default.to_str().unwrap()); // la misma: sin cambios
+        assert!(h.state().settings.models_dir.is_none());
+        let new = other.path().join("mis modelos");
+        h.state_mut().set_models_dir(new.to_str().unwrap());
+        steps(&mut h);
+        assert_eq!(Settings::load(dir.path()).models_dir.as_deref(), Some(new.as_path()));
+        h.get_by_label_contains("quedan 0.0 GB");
+        click(&mut h, "Moverlos a la carpeta nueva");
+        wait(&mut h, |a| a.models_move.is_none());
+        assert!(new.join("ggml-small.bin").exists() && !default.join("ggml-small.bin").exists());
+        assert!(h.state().models_status.contains("movidos") && h.state().old_models_dir.is_none());
+
+        // El siguiente arranque la recuerda.
+        let env = Env { override_dir: Some(dir.path().into()), ..Default::default() };
+        let next = TranscriptorApp::new(env, vec![], vec![]);
+        assert_eq!((next.env.models_dir(), next.model_name.as_str()), (new.clone(), "small"));
+
+        // Si ya había otra versión, no se pisa.
+        std::fs::write(default.join("ggml-small.bin"), "otro").unwrap();
+        h.state_mut().start_models_move(default.clone());
+        assert!(h.state().models_problem().unwrap().contains("Espera"));
+        wait(&mut h, |a| a.models_move.is_none());
+        assert!(h.state().models_status.starts_with('❌'));
+
+        // Disco desconectado: se avisa en lugar de volver a descargar.
+        std::fs::remove_dir_all(&new).unwrap();
+        h.state_mut().start_audio_capture();
+        assert!(!h.state().is_running && h.state().status_message.contains("conectado"));
+        h.state_mut().video_file_path = Some("/x.mp4".into());
+        h.state_mut().start_video_transcription();
+        assert!(!h.state().video_is_running && h.state().video_status.contains("conectado"));
+        steps(&mut h);
+        click(&mut h, "Descargar ahora");
+        assert!(h.state().llm_download.status.contains("conectado"));
+
+        click(&mut h, "Usar la de por defecto");
+        assert_eq!((h.state().env.models_dir(), &h.state().settings.models_dir), (default, &None));
+        assert!(h.state().models_problem().is_none());
+    }
+
+    /// Un carácter que no está en la fuente se ve como un cuadrado vacío.
+    #[test]
+    fn every_icon_exists_in_the_font() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |_| ());
+        let mut missing = Vec::new();
+        for file in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("src")).unwrap() {
+            let path = file.unwrap().path();
+            let source = std::fs::read_to_string(&path).unwrap();
+            let shown = source.split("#[cfg(test)]\n").next().unwrap();
+            for line in shown.lines().filter(|l| !l.trim_start().starts_with("//")) {
+                let text = line.split(" // ").next().unwrap();
+                let absent = |c: &char| !ctx.fonts_mut(|f| f.has_glyph(&egui::FontId::default(), *c));
+                missing.extend(text.chars().filter(|c| !c.is_ascii() && *c != '。').filter(absent));
+            }
+        }
+        assert!(missing.is_empty(), "{missing:#?}");
+    }
+
+    #[test]
+    fn transcripts_fill_the_window() {
+        let (_dir, mut h) = app();
+        for tab in ["Transcripción", "Vídeo"] {
+            click(&mut h, tab);
+            let bottom = h.get_by_label("🗑 Limpiar").rect().bottom();
+            assert!((1370.0..=1400.0).contains(&bottom), "{tab}: {bottom}");
+        }
     }
 
     #[test]

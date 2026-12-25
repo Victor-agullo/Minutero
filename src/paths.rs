@@ -18,6 +18,8 @@ pub struct Env {
     pub home: PathBuf,
     /// Directorio de datos de aplicaciones del sistema.
     pub app_data: PathBuf,
+    /// Carpeta de modelos elegida en los ajustes.
+    pub custom_models: Option<PathBuf>,
 }
 
 impl Env {
@@ -32,24 +34,29 @@ impl Env {
                 .unwrap_or_default(),
             app_data: app_data_dir(env::consts::OS, &home, var("LOCALAPPDATA"), var("XDG_DATA_HOME")),
             home,
+            custom_models: None,
         }
     }
 
-    /// Directorio de datos: contiene `models/`. Se respeta una carpeta `models/` ya
-    /// existente (junto al directorio actual o junto al ejecutable).
+    /// Ajustes, huellas de voz y motor de resúmenes. No depende de desde dónde se lance.
     pub fn data_dir(&self) -> PathBuf {
-        if let Some(dir) = &self.override_dir {
-            return dir.clone();
-        }
-        [&self.cwd, &self.exe_dir]
-            .into_iter()
-            .find(|d| d.join("models").is_dir())
-            .unwrap_or(&self.app_data)
-            .clone()
+        self.override_dir.as_ref().unwrap_or(&self.app_data).clone()
     }
 
+    /// La carpeta elegida o, si no, la de por defecto.
     pub fn models_dir(&self) -> PathBuf {
-        self.data_dir().join("models")
+        self.custom_models.clone().unwrap_or_else(|| self.default_models_dir())
+    }
+
+    /// Se respeta una carpeta `models/` ya existente (junto al directorio actual o junto
+    /// al ejecutable).
+    pub fn default_models_dir(&self) -> PathBuf {
+        let data = self.data_dir();
+        let local = [&self.cwd, &self.exe_dir].into_iter().find(|d| d.join("models").is_dir());
+        match local {
+            Some(dir) if self.override_dir.is_none() => dir.join("models"),
+            _ => data.join("models"),
+        }
     }
 
     pub fn minutes_dir(&self) -> PathBuf {
@@ -115,7 +122,7 @@ mod tests {
     fn existing_folders_win_over_app_data() {
         let tmp = tempfile::tempdir().unwrap();
         let d = |n: &str| tmp.path().join(n);
-        let mut e = Env { override_dir: None, cwd: d("cwd"), exe_dir: d("exe"), home: d("home"), app_data: d("data") };
+        let mut e = Env { override_dir: None, cwd: d("cwd"), exe_dir: d("exe"), home: d("home"), app_data: d("data"), custom_models: None };
 
         assert_eq!(e.models_dir(), d("data").join("models"));
         assert_eq!(e.minutes_dir(), d("home").join("Minutas"));
@@ -127,6 +134,12 @@ mod tests {
         fs::create_dir_all(d("cwd").join("minutas")).unwrap();
         assert_eq!(e.models_dir(), d("cwd").join("models"));
         assert_eq!(e.minutes_dir(), d("cwd").join("minutas"));
+
+        // Los ajustes no cambian de sitio según desde dónde se abra el programa.
+        assert_eq!(e.data_dir(), d("data"));
+        e.custom_models = Some(d("otro disco"));
+        assert_eq!(e.models_dir(), d("otro disco"));
+        e.custom_models = None;
 
         let ff = d("exe").join(format!("ffmpeg{}", env::consts::EXE_SUFFIX));
         fs::write(&ff, "").unwrap();

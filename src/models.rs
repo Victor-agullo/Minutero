@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
-use std::io::Write;
+use std::io::{Read, Write};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -53,6 +53,77 @@ pub fn ensure_overlap_model(dir: &Path, status: &dyn Fn(String)) -> Result<PathB
     ensure_checked(
         dir, OVERLAP_MODEL_FILE, OVERLAP_MODEL_URL, Some(OVERLAP_MODEL_SHA256), status, &AtomicBool::new(false),
     )
+}
+
+/// Archivos de modelos que hay en `dir`, con su tamaño. Solo los de este programa.
+pub fn downloaded(dir: &Path) -> Vec<(String, u64)> {
+    WHISPER_MODELS.iter().map(|(name, _)| whisper_file(name))
+        .chain([SPEAKER_MODEL_FILE.into(), OVERLAP_MODEL_FILE.into()])
+        .chain(crate::llm::MODELS.iter().map(crate::llm::model_file))
+        .filter_map(|f| {
+            let info = std::fs::metadata(dir.join(&f)).ok().filter(|m| m.is_file())?;
+            Some((f, info.len()))
+        })
+        .collect()
+}
+
+/// Mueve los modelos a otra carpeta, aunque esté en otro disco. Cada original se borra
+/// solo cuando su copia está completa. Nunca sobrescribe un archivo distinto.
+pub fn move_all(from: &Path, to: &Path, status: &dyn Fn(String)) -> Result<()> {
+    let mut kept = Vec::new();
+    for (file, size) in downloaded(from) {
+        let (source, target) = (from.join(&file), to.join(&file));
+        status(format!("Moviendo {file} ({} MB)...", size / 1_000_000));
+        if target.exists() {
+            if same_content(&source, &target)? {
+                std::fs::remove_file(&source)?;
+            } else {
+                kept.push(file);
+            }
+        } else if std::fs::rename(&source, &target).is_err() {
+            // En otro disco no se puede renombrar: hay que copiar.
+            copy_then_remove(&source, &target, size)
+                .with_context(|| format!("No se pudo mover {file}. El original sigue en {}", from.display()))?;
+        }
+    }
+    if !kept.is_empty() {
+        bail!("Ya había otra versión en la carpeta nueva. No se han tocado: {}", kept.join(", "));
+    }
+    Ok(())
+}
+
+fn copy_then_remove(source: &Path, target: &Path, size: u64) -> Result<()> {
+    let part = target.with_extension("part");
+    let copy = || -> Result<()> {
+        let mut output = std::fs::File::create(&part)?;
+        let copied = std::io::copy(&mut std::fs::File::open(source)?, &mut output)?;
+        output.sync_all()?;
+        anyhow::ensure!(copied == size, "la copia está incompleta");
+        std::fs::rename(&part, target)?;
+        Ok(())
+    };
+    copy().inspect_err(|_| {
+        let _ = std::fs::remove_file(&part);
+    })?;
+    std::fs::remove_file(source)?;
+    Ok(())
+}
+
+fn same_content(a: &Path, b: &Path) -> Result<bool> {
+    // La misma carpeta por dos caminos (enlaces): no hay copia que conservar.
+    if std::fs::canonicalize(a)? == std::fs::canonicalize(b)? {
+        return Ok(false);
+    }
+    let digest = |path: &Path| -> Result<_> {
+        let (mut file, mut hash, mut block) = (std::fs::File::open(path)?, Sha256::new(), vec![0; 1 << 20]);
+        loop {
+            match file.read(&mut block)? {
+                0 => return Ok(hash.finalize()),
+                n => hash.update(&block[..n]),
+            }
+        }
+    };
+    Ok(std::fs::metadata(a)?.len() == std::fs::metadata(b)?.len() && digest(a)? == digest(b)?)
 }
 
 /// Devuelve la ruta del modelo, descargándolo si no existe.
@@ -132,7 +203,6 @@ async fn download(
 pub mod tests {
     use super::*;
     use std::cell::RefCell;
-    use std::io::Read;
     use std::net::TcpListener;
 
     /// Servidor HTTP mínimo que responde una sola vez con `response`.
@@ -213,6 +283,37 @@ pub mod tests {
         let file = dir.path().join("f");
         std::fs::write(&file, "").unwrap();
         assert!(ensure(&file, "m.bin", "http://x", &|_| ()).is_err());
+    }
+
+    #[test]
+    fn models_move_without_losing_or_overwriting_anything() {
+        let (from, to) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let put = |dir: &tempfile::TempDir, file: &str, text: &str| std::fs::write(dir.path().join(file), text).unwrap();
+        put(&from, "ggml-small.bin", "a");
+        put(&from, SPEAKER_MODEL_FILE, "igual");
+        put(&to, SPEAKER_MODEL_FILE, "igual");
+        put(&from, "notas.txt", "de otra persona");
+        assert_eq!(downloaded(from.path()), [("ggml-small.bin".into(), 1), (SPEAKER_MODEL_FILE.into(), 5)]);
+        move_all(from.path(), to.path(), &|_| ()).unwrap();
+        assert!(downloaded(from.path()).is_empty() && from.path().join("notas.txt").exists());
+        assert_eq!(downloaded(to.path()).len(), 2);
+
+        put(&from, "ggml-small.bin", "b");
+        assert!(move_all(from.path(), to.path(), &|_| ()).unwrap_err().to_string().contains("ggml-small.bin"));
+        assert_eq!(std::fs::read(to.path().join("ggml-small.bin")).unwrap(), b"a");
+        // Moverse sobre sí misma no borra nada.
+        assert!(move_all(to.path(), to.path(), &|_| ()).is_err());
+        assert_eq!(downloaded(to.path()).len(), 2);
+
+        // Entre discos se copia; si algo falla, el original se conserva.
+        let (source, target) = (from.path().join("ggml-small.bin"), to.path().join("x.bin"));
+        assert!(copy_then_remove(&source, &target, 99).unwrap_err().to_string().contains("incompleta"));
+        assert!(source.exists() && files(to.path()) == 2);
+        copy_then_remove(&source, &target, 1).unwrap();
+        assert!(!source.exists() && target.exists());
+        put(&from, "ggml-small.bin", "b");
+        let error = move_all(from.path(), &to.path().join("no existe"), &|_| ()).unwrap_err();
+        assert!(error.to_string().contains("El original sigue"));
     }
 
     #[test]

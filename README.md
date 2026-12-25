@@ -77,7 +77,11 @@ Opciones, añadidas con `| bash -s -- OPCIÓN`:
 | Windows | `%LOCALAPPDATA%\Transcriptor\models` | `Minutas`, en tu carpeta de usuario |
 | macOS | `~/Library/Application Support/Transcriptor/models` | `~/Minutas` |
 
-Si lo ejecutas desde una carpeta que ya contiene `models/` o `minutas/` (por ejemplo, el código fuente), usa esas. La variable `MINUTERO_HOME` permite elegir otra carpeta.
+Si lo ejecutas desde una carpeta que ya contiene `models/` o `minutas/` (por ejemplo, el código fuente), usa esas.
+
+La carpeta de los modelos se puede cambiar en **⚙️ Configuración → Carpeta de los modelos**, por ejemplo a otro disco. Ahí se descargan y se buscan todos, y un botón mueve los que ya tuvieras. Los ajustes, las huellas de voz y el motor de resúmenes (unos 100 MB) se quedan en la carpeta de datos del programa.
+
+La variable `MINUTERO_HOME` permite cambiar la carpeta de datos completa.
 
 ---
 

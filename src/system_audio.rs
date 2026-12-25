@@ -51,7 +51,7 @@ fn describe(os: &str, devices: Vec<DeviceInfo>) -> LoopbackInfo {
         message: if available {
             format!("✅ {} salidas de audio que se pueden capturar", devices.len())
         } else {
-            "⚠️ No se detecta ninguna salida de audio que capturar".into()
+            "⚠ No se detecta ninguna salida de audio que capturar".into()
         },
         instructions: instructions.iter().map(|s| s.to_string()).collect(),
         loopback_devices: devices,

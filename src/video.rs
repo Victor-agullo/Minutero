@@ -54,13 +54,13 @@ pub fn video_transcription_thread(
                     .and_then(|p| OverlapDetector::load(&p)?.detect(&audio, &|| stop.load(Ordering::SeqCst)))
                 {
                     Ok(o) => overlaps = o,
-                    Err(e) => warn(&tx, &format!("⚠️ No se marcarán las voces superpuestas: {e:#}")),
+                    Err(e) => warn(&tx, &format!("⚠ No se marcarán las voces superpuestas: {e:#}")),
                 }
             }
-            Err(e) => warn(&tx, &format!("⚠️ No se pudieron identificar los hablantes: {e:#}")),
+            Err(e) => warn(&tx, &format!("⚠ No se pudieron identificar los hablantes: {e:#}")),
         }
     } else {
-        warn(&tx, "ℹ️ Identificación de hablantes desactivada (actívala en Configuración).");
+        warn(&tx, "ℹ Identificación de hablantes desactivada (actívala en Configuración).");
     }
     if stop.load(Ordering::SeqCst) {
         return Ok(());
@@ -132,7 +132,7 @@ fn find_speakers(
         total_duration: audio.len() as f64 / WHISPER_SAMPLE_RATE as f64,
     });
     warn(tx, &if num_speakers == 0 {
-        "⚠️ No se ha detectado voz en el archivo.".into()
+        "⚠ No se ha detectado voz en el archivo.".into()
     } else {
         format!("✅ {num_speakers} hablante(s) detectado(s)")
     });
@@ -170,7 +170,7 @@ fn transcribe(
         )));
         // Un fragmento ilegible no debe echar a perder el resto del archivo.
         let segments = transcriber.transcribe(&audio[chunk.clone()]).unwrap_or_else(|e| {
-            warn(tx, &format!("⚠️ Fragmento [{}] sin transcribir: {e:#}", format_timestamp(offset)));
+            warn(tx, &format!("⚠ Fragmento [{}] sin transcribir: {e:#}", format_timestamp(offset)));
             vec![]
         });
         for mut words in segments {

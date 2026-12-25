@@ -66,7 +66,7 @@ pub fn model(id: &str) -> &'static LlmModel {
     MODELS.iter().find(|m| m.id == id).unwrap_or(&MODELS[0])
 }
 
-fn model_file(m: &LlmModel) -> String {
+pub fn model_file(m: &LlmModel) -> String {
     format!("{}.gguf", m.id)
 }
 
@@ -74,8 +74,8 @@ fn engine_dir(data: &Path) -> PathBuf {
     data.join("llm").join(ENGINE_VERSION)
 }
 
-pub fn is_downloaded(data: &Path, m: &LlmModel) -> bool {
-    data.join("models").join(model_file(m)).is_file() && engine_dir(data).is_dir()
+pub fn is_downloaded(data: &Path, models: &Path, m: &LlmModel) -> bool {
+    models.join(model_file(m)).is_file() && engine_dir(data).is_dir()
 }
 
 fn engine_package(os: &str, arch: &str) -> Result<(&'static str, &'static str)> {
@@ -95,12 +95,14 @@ pub struct Files {
     pub model: PathBuf,
 }
 
-/// Descarga lo que falte.
-pub fn ensure(data: &Path, m: &LlmModel, status: &dyn Fn(String), stop: &AtomicBool) -> Result<Files> {
+/// Descarga lo que falte: el motor en `data` y el modelo en `models`.
+pub fn ensure(
+    data: &Path, models: &Path, m: &LlmModel, status: &dyn Fn(String), stop: &AtomicBool,
+) -> Result<Files> {
     let (package, sha256) = engine_package(std::env::consts::OS, std::env::consts::ARCH)?;
     let url = format!("{ENGINE_URL}/{ENGINE_VERSION}/llama-{ENGINE_VERSION}-bin-{package}");
     let server = ensure_engine(&engine_dir(data), package, &url, sha256, status, stop)?;
-    let model = ensure_checked(&data.join("models"), &model_file(m), m.url, Some(m.sha256), status, stop)?;
+    let model = ensure_checked(models, &model_file(m), m.url, Some(m.sha256), status, stop)?;
     Ok(Files { server, model })
 }
 
@@ -358,10 +360,11 @@ http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--por
     #[cfg(target_os = "linux")]
     fn server_answers_fails_and_stops() {
         let data = tempfile::tempdir().unwrap();
-        assert!(!is_downloaded(data.path(), &MODELS[0]));
+        let models = data.path().join("models");
+        assert!(!is_downloaded(data.path(), &models, &MODELS[0]));
         install_fake(data.path());
-        assert!(is_downloaded(data.path(), &MODELS[0]) && is_supported());
-        let files = ensure(data.path(), &MODELS[0], &|_| (), &AtomicBool::new(false)).unwrap();
+        assert!(is_downloaded(data.path(), &models, &MODELS[0]) && is_supported());
+        let files = ensure(data.path(), &models, &MODELS[0], &|_| (), &AtomicBool::new(false)).unwrap();
 
         // El sistema cerrará el modelo si el programa muere (aquí se comprueba y se deshace).
         die_with_parent().unwrap();

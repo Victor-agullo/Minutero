@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const FILE: &str = "ajustes.json";
 /// Vida máxima de una huella de voz que no se vuelve a oír.
@@ -27,6 +27,8 @@ pub struct Settings {
     pub summary: bool,
     pub summary_model: String,
     pub summary_timing: SummaryTiming,
+    /// Carpeta de los modelos, o `None` para la de por defecto.
+    pub models_dir: Option<PathBuf>,
 }
 
 impl Default for Settings {
@@ -37,6 +39,7 @@ impl Default for Settings {
             summary: false,
             summary_model: crate::llm::MODELS[0].id.into(),
             summary_timing: SummaryTiming::default(),
+            models_dir: None,
         }
     }
 }
@@ -67,7 +70,7 @@ mod tests {
         assert!(!fresh.voice_memory && !fresh.summary);
         assert_eq!(fresh.summary_timing, SummaryTiming::Parallel);
 
-        let mut s = Settings { voice_memory: true, summary_timing: SummaryTiming::Serial, ..fresh.clone() };
+        let mut s = Settings { voice_memory: true, summary_timing: SummaryTiming::Serial, models_dir: Some("/otro".into()), ..fresh.clone() };
         s.save(dir.path()).unwrap();
         assert_eq!(Settings::load(dir.path()), s);
 
