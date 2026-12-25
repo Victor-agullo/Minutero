@@ -12,6 +12,7 @@ use transcriptor::diarize::{
     voice_windows,
 };
 use transcriptor::models;
+use transcriptor::overlap::{OverlapDetector, second_speaker};
 use transcriptor::segmenter::{Segmenter, Utterance};
 
 /// (inicio, fin, persona)
@@ -98,8 +99,8 @@ fn live_lines_do_not_repeat_words_and_carry_the_speaker() {
             tracker.track_line(id, u as u64, &piece);
             lines.push((id, piece.text, piece.speaker));
         }
-        for (id, speaker) in tracker.corrections() {
-            lines[id as usize].2 = Some(speaker);
+        for c in tracker.corrections() {
+            lines[c.line as usize].2 = Some(c.speaker);
         }
     }
     lines.iter().for_each(|l| println!("({:?}) {}", l.2, l.1));
@@ -108,4 +109,75 @@ fn live_lines_do_not_repeat_words_and_carry_the_speaker() {
     }
     let speakers: std::collections::BTreeSet<_> = lines.iter().filter_map(|l| l.2).collect();
     assert_eq!(speakers.len(), 2);
+}
+
+/// La mujer empieza a hablar 2,5 s antes de que acabe el hombre.
+#[test]
+#[ignore = "descarga modelos reales"]
+fn people_talking_at_once_are_both_named() {
+    let audio = conversation();
+    let at = |secs: f64| (secs * 16000.0) as usize;
+    let (man, woman) = (&audio[at(TRUTH[2].0)..at(TRUTH[2].1)], &audio[at(TRUTH[1].0)..at(TRUTH[1].1)]);
+    let from = man.len() - at(2.5);
+    let mut mixed = vec![0.0f32; from + woman.len()];
+    mixed.iter_mut().zip(man).for_each(|(m, s)| *m += s);
+    mixed[from..].iter_mut().zip(woman).for_each(|(m, s)| *m += s);
+
+    let windows = voice_windows(&mut embedder(), &mixed, &mut |_| true).unwrap();
+    let embeddings: Vec<&[f32]> = windows.iter().map(|w| w.embedding.as_slice()).collect();
+    let labels = cluster(&embeddings, Speakers::Exactly(2));
+    let turns: Vec<Turn> =
+        windows.iter().zip(labels).map(|(w, speaker)| Turn { start: w.start, end: w.end, speaker }).collect();
+    let path = models::ensure_overlap_model(&models_dir(), &|s| println!("{s}")).unwrap();
+    let mut detector = OverlapDetector::load(&path).unwrap();
+    let overlaps = detector.detect(&mixed, &|| false).unwrap();
+    println!("{overlaps:?}");
+
+    let secs = from as f64 / 16000.0;
+    let (first, second) = (speaker_at(&turns, 1.0).unwrap(), speaker_at(&turns, secs + 5.0).unwrap());
+    assert_ne!(first, second);
+    assert_eq!(second_speaker(&overlaps, &turns, secs - 1.0, secs + 2.5, first), Some(second));
+    assert_eq!(second_speaker(&overlaps, &turns, secs, secs + 4.0, second), Some(first));
+    assert_eq!(second_speaker(&overlaps, &turns, 0.0, secs - 0.5, first), None);
+    // Sin nadie a la vez, no se inventa a una segunda persona.
+    assert!(detector.detect(&audio, &|| false).unwrap().is_empty());
+}
+
+/// Memoria del proceso en MB: (actual, máxima).
+#[cfg(target_os = "linux")]
+fn memory() -> (usize, usize) {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let mb = |key: &str| -> usize {
+        let line = status.lines().find(|l| l.starts_with(key)).unwrap();
+        line.split_whitespace().nth(1).unwrap().parse::<usize>().unwrap() / 1024
+    };
+    (mb("VmRSS:"), mb("VmHWM:"))
+}
+
+/// Al terminar, la memoria de Whisper vuelve al sistema (hace falta para resumir en serie).
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "descarga modelos reales; mide la memoria de todo el proceso"]
+fn whisper_memory_is_returned() {
+    // En un proceso propio: las demás pruebas también cargan modelos.
+    if std::env::var_os("TRANSCRIPTOR_TEST_MEMORY").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "whisper_memory_is_returned", "--ignored", "--nocapture"])
+            .env("TRANSCRIPTOR_TEST_MEMORY", "1")
+            .status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    let whisper = std::env::var("MINUTERO_TEST_WHISPER").unwrap_or_else(|_| "tiny".into());
+    let path = models::ensure_whisper(&models_dir(), &whisper, &|s| println!("{s}")).unwrap();
+    let audio = conversation();
+    let before = memory().0;
+    {
+        let model = WhisperModel::load(&path).unwrap();
+        let mut session = model.session(&LanguageConfig::default()).unwrap();
+        session.transcribe(&audio).unwrap();
+    }
+    let (after, peak) = memory();
+    println!("{whisper}: {before} MB antes, {peak} MB como máximo, {after} MB después");
+    assert!(after - before.min(after) < (peak - before) / 4, "no se ha liberado la memoria");
 }

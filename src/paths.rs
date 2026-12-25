@@ -35,9 +35,9 @@ impl Env {
         }
     }
 
-    /// Directorio que contiene `models/`. Se respeta una carpeta `models/` ya
+    /// Directorio de datos: contiene `models/`. Se respeta una carpeta `models/` ya
     /// existente (junto al directorio actual o junto al ejecutable).
-    fn base(&self) -> PathBuf {
+    pub fn data_dir(&self) -> PathBuf {
         if let Some(dir) = &self.override_dir {
             return dir.clone();
         }
@@ -49,7 +49,7 @@ impl Env {
     }
 
     pub fn models_dir(&self) -> PathBuf {
-        self.base().join("models")
+        self.data_dir().join("models")
     }
 
     pub fn minutes_dir(&self) -> PathBuf {
@@ -68,6 +68,24 @@ impl Env {
             .find(|p| p.is_file())
             .unwrap_or_else(|| PathBuf::from("ffmpeg"))
     }
+}
+
+/// Escribe un archivo legible solo por quien lo crea, sin dejarlo nunca a medias.
+pub fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
+    let temp = path.with_extension("tmp");
+    let _ = std::fs::remove_file(&temp);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&temp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&temp, path)?;
+    Ok(())
 }
 
 fn app_data_dir(os: &str, home: &Path, local: Option<PathBuf>, xdg: Option<PathBuf>) -> PathBuf {

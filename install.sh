@@ -78,7 +78,27 @@ detect_platform() {
     esac
 }
 
+# Permiso con el que Linux pide la contrasena para leer las huellas de voz.
+POLKIT_FILE="/usr/share/polkit-1/actions/io.github.victor-agullo.transcriptor.policy"
+
+install_polkit_policy() {
+    if [[ ! -d "$(dirname "$POLKIT_FILE")" ]]; then
+        warn "Este sistema no tiene polkit: el recuerdo de voces no estara disponible."; return
+    fi
+    "$BINARY" --polkit-policy > "$TMP/policy" 2>/dev/null || return 0
+    if cmp -s "$TMP/policy" "$POLKIT_FILE"; then return; fi
+    if as_root install -m 644 "$TMP/policy" "$POLKIT_FILE"; then
+        ok "Permiso para proteger las huellas de voz con la contrasena del sistema"
+    else
+        warn "Sin este permiso no se podra activar el recuerdo de voces. Vuelve a ejecutar el instalador para reintentarlo."
+    fi
+}
+
 uninstall() {
+    # Las huellas de voz son datos biometricos: no se conservan.
+    if [[ -x "$BINARY" ]]; then "$BINARY" --forget-voices 2>/dev/null || true; fi
+    rm -f "$DATA_DIR/voces.cifrado"
+    if [[ "$PLATFORM" == linux && -f "$POLKIT_FILE" ]]; then as_root rm -f "$POLKIT_FILE" || true; fi
     rm -f "$BIN_DIR/$APP"
     if [[ "$PLATFORM" == linux ]]; then
         rm -f "$BINARY" "$DATA_DIR"/lib*.so* "$DESKTOP"
@@ -106,24 +126,24 @@ system_packages() { # run|build
         as_root apt-get update -qq || warn "apt-get update ha fallado"
         list=(ca-certificates curl xz-utils pulseaudio-utils libxkbcommon0 libxkbcommon-x11-0
               libgl1 libegl1 libwayland-client0 libx11-xcb1 libxcursor1 libxi6 libxrandr2
-              libvulkan1 mesa-vulkan-drivers ffmpeg)
+              libvulkan1 mesa-vulkan-drivers libgomp1 openssl ffmpeg)
         [[ "$1" == build ]] && list+=(build-essential cmake pkg-config libclang-dev)
         install_packages env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends -- "${list[@]}"
     elif have dnf; then
         list=(ca-certificates curl xz tar pulseaudio-utils libxkbcommon libxkbcommon-x11
               mesa-libGL mesa-libEGL libwayland-client libX11-xcb libXcursor libXi libXrandr
-              vulkan-loader mesa-vulkan-drivers)
+              vulkan-loader mesa-vulkan-drivers libgomp openssl-libs)
         have ffmpeg || list+=(ffmpeg-free)
         [[ "$1" == build ]] && list+=(gcc-c++ make cmake pkgconf clang-devel)
         install_packages dnf install -y -q -- "${list[@]}"
     elif have pacman; then
         list=(ca-certificates curl xz tar libpulse libxkbcommon libxkbcommon-x11 libglvnd
-              libxcursor libxi libxrandr vulkan-icd-loader ffmpeg)
+              libxcursor libxi libxrandr vulkan-icd-loader openssl gcc-libs ffmpeg)
         [[ "$1" == build ]] && list+=(base-devel cmake clang)
         install_packages pacman -Sy --needed --noconfirm -- "${list[@]}"
     elif have zypper; then
         list=(ca-certificates curl xz tar pulseaudio-utils libxkbcommon0 libxkbcommon-x11-0
-              Mesa-libGL1 Mesa-libEGL1 libXcursor1 libXi6 libXrandr2 libvulkan1 ffmpeg)
+              Mesa-libGL1 Mesa-libEGL1 libXcursor1 libXi6 libXrandr2 libvulkan1 libgomp1 openssl ffmpeg)
         [[ "$1" == build ]] && list+=(gcc-c++ make cmake pkg-config clang-devel)
         install_packages zypper --non-interactive install -- "${list[@]}"
     else
@@ -340,6 +360,7 @@ main() {
     if [[ "$PLATFORM" == macos ]]; then macos_bundle; else linux_launcher; fi
     install_ffmpeg
     add_to_path
+    if [[ "$PLATFORM" == linux ]]; then install_polkit_policy; fi
     if [[ "$PLATFORM" == linux ]] && ! have parecord; then
         warn "Falta parecord (paquete pulseaudio-utils): no se podra capturar en vivo."
     fi

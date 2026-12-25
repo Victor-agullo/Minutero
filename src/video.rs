@@ -10,8 +10,9 @@ use std::sync::mpsc::Sender;
 
 use crate::asr::{Transcriber, WhisperModel};
 use crate::data::{DiarizeConfig, LanguageConfig, TimelineEntry, VideoMessage, WHISPER_SAMPLE_RATE};
-use crate::diarize::{Embedder, OnnxEmbedder, Speakers, Turn, cluster, split_by_speaker, voice_windows};
+use crate::diarize::{Embedder, OnnxEmbedder, Speakers, Turn, cluster, speaker_voices, split_by_speaker, voice_windows};
 use crate::models;
+use crate::overlap::{Overlap, OverlapDetector, second_speaker};
 use crate::paths::Env;
 use crate::segmenter::split_at_pauses;
 
@@ -39,14 +40,23 @@ pub fn video_transcription_thread(
     status("Verificando modelo Whisper...".into());
     let whisper_path = models::ensure_whisper(&env.models_dir(), model_name, &status)?;
 
-    let mut turns = Vec::new();
+    let (mut turns, mut overlaps) = (Vec::new(), Vec::new());
     if diarize.enabled {
         warn(&tx, "⏳ Analizando voces...");
         let result = models::ensure_speaker_model(&env.models_dir(), &status)
             .and_then(|p| OnnxEmbedder::load(&p))
             .and_then(|mut e| find_speakers(&audio, &mut e, &diarize, &tx, &stop));
         match result {
-            Ok(t) => turns = t,
+            Ok(t) => {
+                turns = t;
+                status("Buscando voces superpuestas...".into());
+                match models::ensure_overlap_model(&env.models_dir(), &status)
+                    .and_then(|p| OverlapDetector::load(&p)?.detect(&audio, &|| stop.load(Ordering::SeqCst)))
+                {
+                    Ok(o) => overlaps = o,
+                    Err(e) => warn(&tx, &format!("⚠️ No se marcarán las voces superpuestas: {e:#}")),
+                }
+            }
             Err(e) => warn(&tx, &format!("⚠️ No se pudieron identificar los hablantes: {e:#}")),
         }
     } else {
@@ -58,7 +68,14 @@ pub fn video_transcription_thread(
 
     status("Cargando modelo Whisper...".into());
     let mut session = WhisperModel::load(&whisper_path)?.session(&lang)?;
-    transcribe(&audio, &turns, &mut session, &tx, &stop, if diarize.enabled { DIARIZE_PROGRESS } else { 0.0 })
+    let progress = if diarize.enabled { DIARIZE_PROGRESS } else { 0.0 };
+    transcribe(&audio, &turns, &overlaps, &mut session, &tx, &stop, progress);
+    // Primero se libera la memoria: al recibir el aviso puede empezar el resumen.
+    drop((session, audio));
+    if !stop.load(Ordering::SeqCst) {
+        let _ = tx.send(VideoMessage::Done);
+    }
+    Ok(())
 }
 
 fn warn(tx: &Sender<VideoMessage>, text: &str) {
@@ -103,6 +120,7 @@ fn find_speakers(
     })?;
     let embeddings: Vec<&[f32]> = windows.iter().map(|w| w.embedding.as_slice()).collect();
     let labels = cluster(&embeddings, Speakers::for_file(config));
+    let _ = tx.send(VideoMessage::Voices(speaker_voices(windows.iter().zip(labels.iter().copied()))));
     let num_speakers = labels.iter().max().map_or(0, |m| m + 1);
     let turns: Vec<Turn> = windows.iter().zip(labels)
         .map(|(w, speaker)| Turn { start: w.start, end: w.end, speaker })
@@ -135,15 +153,16 @@ fn timeline(turns: &[Turn]) -> Vec<TimelineEntry> {
 fn transcribe(
     audio: &[f32],
     turns: &[Turn],
+    overlaps: &[Overlap],
     transcriber: &mut dyn Transcriber,
     tx: &Sender<VideoMessage>,
     stop: &AtomicBool,
     progress_base: f32,
-) -> Result<()> {
+) {
     let chunks: Vec<Range<usize>> = split_at_pauses(audio, CHUNK_SECS);
     for (i, chunk) in chunks.iter().enumerate() {
         if stop.load(Ordering::SeqCst) {
-            return Ok(());
+            return;
         }
         let offset = chunk.start as f64 / WHISPER_SAMPLE_RATE as f64;
         let _ = tx.send(VideoMessage::Status(format!(
@@ -160,20 +179,21 @@ fn transcribe(
                 w.end += offset;
             }
             for piece in split_by_speaker(&words, turns) {
+                let also = piece.speaker
+                    .and_then(|s| second_speaker(overlaps, turns, piece.start, piece.end, s));
                 let _ = tx.send(VideoMessage::Segment {
                     timestamp: format_timestamp(piece.start),
                     time_secs: piece.start,
                     duration_secs: piece.end - piece.start,
                     text: piece.text,
                     speaker_id: piece.speaker,
+                    also,
                 });
             }
         }
         let done = (i + 1) as f32 / chunks.len() as f32;
         let _ = tx.send(VideoMessage::Progress(progress_base + (1.0 - progress_base) * done));
     }
-    let _ = tx.send(VideoMessage::Done);
-    Ok(())
 }
 
 fn format_timestamp(secs: f64) -> String {
@@ -227,6 +247,7 @@ mod tests {
         std::fs::create_dir(&models).unwrap();
         std::fs::copy(fixtures().join("ggml-test-tiny.bin"), models.join("ggml-test.bin")).unwrap();
         std::fs::copy(fixtures().join("embed_time_first.onnx"), models.join(models::SPEAKER_MODEL_FILE)).unwrap();
+        std::fs::copy(fixtures().join("overlap.onnx"), models.join(models::OVERLAP_MODEL_FILE)).unwrap();
         let env = Env { override_dir: Some(dir.path().into()), ..Default::default() };
         (dir, env)
     }
@@ -269,6 +290,11 @@ mod tests {
         write_wav(&wav, &vec![0.0; SR]);
         assert!(warned(&run(&env, &wav, true, false).1, "No se ha detectado voz"));
 
+        write_wav(&wav, &speech(2));
+        std::fs::write(env.models_dir().join(models::OVERLAP_MODEL_FILE), "x").unwrap();
+        let (_, msgs) = run(&env, &wav, true, false);
+        assert!(done(&msgs) && warned(&msgs, "voces superpuestas"));
+
         std::fs::write(env.models_dir().join(models::SPEAKER_MODEL_FILE), "x").unwrap();
         let (_, msgs) = run(&env, &wav, true, false);
         assert!(done(&msgs) && warned(&msgs, "No se pudieron identificar"));
@@ -306,12 +332,12 @@ mod tests {
         let (tx, rx) = channel();
         let turns = [Turn { start: 0.0, end: 2.0, speaker: 0 }, Turn { start: 60.0, end: 75.0, speaker: 1 }];
         let stop = AtomicBool::new(false);
-        transcribe(&speech(75), &turns, &mut FakeAsr(0), &tx, &stop, 0.3).unwrap();
+        transcribe(&speech(75), &turns, &[], &mut FakeAsr(0), &tx, &stop, 0.3);
         stop.store(true, Ordering::SeqCst);
-        transcribe(&speech(5), &turns, &mut FakeAsr(0), &tx, &stop, 0.0).unwrap();
+        transcribe(&speech(5), &turns, &[], &mut FakeAsr(0), &tx, &stop, 0.0);
         drop(tx);
         let msgs: Vec<_> = rx.iter().collect();
-        assert!(done(&msgs) && warned(&msgs, "ruido"));
+        assert!(warned(&msgs, "ruido"));
         let segments: Vec<_> = msgs.iter().filter_map(|m| match m {
             VideoMessage::Segment { timestamp, text, speaker_id, .. } => Some((timestamp.as_str(), text.as_str(), *speaker_id)),
             _ => None,

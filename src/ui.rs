@@ -4,7 +4,7 @@ use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread;
 use std::time::Duration;
 
@@ -13,12 +13,92 @@ use crate::capture;
 use crate::data::{
     AudioMessage, DeviceInfo, DiarizeConfig, DiarizeMode, InterlocutorProfile,
     LanguageConfig, LiveLine, SourceType, SpeakerInfo, TimelineEntry, TranscriptSegment,
-    View, VideoMessage, SPEAKER_COLORS, SOURCE_LANGUAGES,
+    View, VideoMessage, SPEAKER_COLORS, SOURCE_LANGUAGES, speaker_names,
 };
 use crate::models::{WHISPER_MODELS, default_whisper_model};
 use crate::paths::Env;
+use crate::settings::{MAX_VOICE_DAYS, Settings, SummaryTiming};
+use crate::summary::{self, SummaryJob, SummaryMessage};
 use crate::system_audio::{LoopbackInfo, LoopbackStatus, check_loopback_status};
+use crate::turns::TURNS;
 use crate::video::video_transcription_thread;
+use crate::voice_memory::{AUTO_LOCK, HeardVoices, VoiceMemory};
+use crate::voiceprints::{system_book, system_password, unix_now};
+use crate::llm;
+
+/// Últimas líneas que no se resumen todavía: su hablante aún puede corregirse.
+const UNSETTLED_LINES: usize = 10;
+
+/// Resumen de una transcripción.
+#[derive(Default)]
+pub struct Summary {
+    pub job: Option<SummaryJob>,
+    pub status: String,
+    pub text: String,
+    /// Nº de líneas ya enviadas al modelo.
+    sent: usize,
+    /// Minuta a la que añadir el resumen.
+    minute: Option<PathBuf>,
+}
+
+impl Summary {
+    /// Envía las líneas nuevas en partes completas; con `last`, también el resto.
+    fn feed(&mut self, lines: &[String], last: bool) {
+        let Some(job) = self.job.as_mut().filter(|j| j.is_open()) else { return };
+        if last {
+            job.send(lines.get(self.sent..).unwrap_or_default().join("\n"));
+            self.sent = lines.len();
+            job.finish();
+            return;
+        }
+        let settled = lines.len().saturating_sub(UNSETTLED_LINES);
+        let mut size = 0;
+        for i in self.sent..settled {
+            let line = summary::text_size(&lines[i]);
+            if size > 0 && size + line > summary::PART_SIZE {
+                job.send(lines[self.sent..i].join("\n"));
+                (self.sent, size) = (i, 0);
+            }
+            size += line;
+        }
+    }
+
+    /// Recoge el resultado y lo añade a la minuta.
+    fn poll(&mut self, speakers: &[SpeakerInfo]) {
+        let Some(job) = &self.job else { return };
+        loop {
+            let message = match job.rx.try_recv() {
+                Ok(message) => message,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => SummaryMessage::Error("se ha interrumpido".into()),
+            };
+            match message {
+                SummaryMessage::Status(s) => self.status = format!("📝 {s}"),
+                SummaryMessage::Error(e) => {
+                    self.status = format!("❌ No se ha podido hacer el resumen: {e}");
+                    self.job = None;
+                    return;
+                }
+                SummaryMessage::Done(text) => {
+                    self.job = None;
+                    self.status = "✅ Resumen terminado".into();
+                    if let Some(path) = self.minute.take() && !text.is_empty()
+                        && let Err(e) = append(&path, &summary::section(&text, speakers))
+                    {
+                        self.status = format!("❌ No se pudo añadir el resumen a la minuta: {e}");
+                    }
+                    self.text = text;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn append(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::OpenOptions::new().append(true).open(path)?.write_all(text.as_bytes())
+}
 
 pub struct TranscriptorApp {
     // ── Navegación ─────────────────────────────────────────────────────────
@@ -54,6 +134,17 @@ pub struct TranscriptorApp {
     pub diarize_config: DiarizeConfig,
     /// Speakers detectados en tiempo real (para la pestaña Transcripción).
     pub rt_speakers: Vec<SpeakerInfo>,
+    rt_heard: HeardVoices,
+
+    // ── Opciones que se conservan ──────────────────────────────────────────
+    pub settings: Settings,
+    pub voice_memory: VoiceMemory,
+    pub rt_summary: Summary,
+    pub video_summary: Summary,
+    /// Resúmenes de sesiones anteriores que aún no han terminado.
+    old_summaries: Vec<(Summary, Vec<SpeakerInfo>)>,
+    /// Descarga anticipada del modelo de resúmenes.
+    pub llm_download: Summary,
 
     // ── Transcripción de vídeo ─────────────────────────────────────────────
     pub video_file_path: Option<String>,
@@ -65,6 +156,7 @@ pub struct TranscriptorApp {
     pub video_stop_signal: Option<Arc<AtomicBool>>,
     /// Speakers detectados en vídeo.
     pub video_speakers: Vec<SpeakerInfo>,
+    video_heard: HeardVoices,
     /// Timeline de diarización para la visualización.
     pub video_timeline: Vec<TimelineEntry>,
     pub video_total_duration: f64,
@@ -80,7 +172,17 @@ impl Default for TranscriptorApp {
 
 impl TranscriptorApp {
     pub fn new(env: Env, inputs: Vec<DeviceInfo>, outputs: Vec<DeviceInfo>) -> Self {
+        let data = env.data_dir();
+        let settings = Settings::load(&data);
         let mut app = Self {
+            voice_memory: VoiceMemory::new(system_book(&data), system_password, settings.voice_days),
+            settings,
+            rt_heard: HeardVoices::default(),
+            video_heard: HeardVoices::default(),
+            rt_summary: Summary::default(),
+            video_summary: Summary::default(),
+            old_summaries: Vec::new(),
+            llm_download: Summary::default(),
             current_view: View::Transcription,
             pick_file: pick_media_file,
             live_lines: Vec::new(),
@@ -132,6 +234,15 @@ fn pick_media_file() -> Option<PathBuf> {
         .pick_file()
 }
 
+/// Hablantes tal como se le dan al modelo de resúmenes: sin nombres.
+fn anonymous(speaker: Option<usize>, also: Option<usize>) -> Option<String> {
+    let first = format!("Speaker {}", speaker? + 1);
+    Some(match also {
+        Some(second) => format!("{first} y Speaker {}", second + 1),
+        None => first,
+    })
+}
+
 impl eframe::App for TranscriptorApp {
     // eframe 0.34: firma corregida — recibe &mut egui::Ui en lugar de &egui::Context.
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -168,8 +279,11 @@ impl eframe::App for TranscriptorApp {
 
         // Mientras hay trabajo en marcha se consulta periódicamente; en reposo
         // solo se redibuja al interactuar.
-        if self.is_running || self.video_is_running {
+        if self.is_running || self.video_is_running || self.voice_memory.is_busy() || self.is_summarizing() {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
+        } else if self.voice_memory.voices.is_some() {
+            // Para bloquear las huellas a su hora aunque nadie toque la ventana.
+            ui.ctx().request_repaint_after(AUTO_LOCK + Duration::from_secs(1));
         }
     }
 }
@@ -187,19 +301,24 @@ impl TranscriptorApp {
         for msg in audio_msgs {
             match msg {
                 AudioMessage::Status(s) => self.status_message = s,
-                AudioMessage::Line { id, name, text, speaker_id } => {
-                    if let Some(sid) = speaker_id {
+                AudioMessage::Line { id, name, text, speaker_id, also } => {
+                    for sid in speaker_id.into_iter().chain(also) {
                         self.ensure_rt_speaker(sid);
                     }
-                    self.live_lines.push(LiveLine { id, name, text, speaker_id });
+                    self.live_lines.push(LiveLine { id, name, text, speaker_id, also });
                 }
                 AudioMessage::Speakers(corrections) => {
-                    for (id, sid) in corrections {
-                        self.ensure_rt_speaker(sid);
-                        if let Some(line) = self.live_lines.iter_mut().find(|l| l.id == id) {
-                            line.speaker_id = Some(sid);
+                    for c in corrections {
+                        self.ensure_rt_speaker(c.speaker);
+                        if let Some(line) = self.live_lines.iter_mut().find(|l| l.id == c.line) {
+                            line.speaker_id = Some(c.speaker);
+                            line.also = c.also;
                         }
                     }
+                }
+                AudioMessage::Voices(voices) => {
+                    self.rt_heard.voices = voices;
+                    self.name_speakers();
                 }
                 AudioMessage::Finished => self.finish_capture(),
                 AudioMessage::Error(e) => self.status_message = format!("❌ Error: {}", e),
@@ -215,8 +334,8 @@ impl TranscriptorApp {
             match msg {
                 VideoMessage::Status(s) => self.video_status = s,
                 VideoMessage::Progress(p) => self.video_progress = p,
-                VideoMessage::Segment { timestamp, time_secs, duration_secs, text, speaker_id } => {
-                    if let Some(sid) = speaker_id {
+                VideoMessage::Segment { timestamp, time_secs, duration_secs, text, speaker_id, also } => {
+                    for sid in speaker_id.into_iter().chain(also) {
                         self.ensure_video_speaker(sid);
                     }
                     self.video_segments.push(TranscriptSegment {
@@ -225,32 +344,171 @@ impl TranscriptorApp {
                         duration_secs,
                         text,
                         speaker_id,
+                        also,
                     });
                 }
+                VideoMessage::Voices(voices) => self.video_heard.voices = voices,
                 VideoMessage::Timeline { entries, num_speakers, total_duration } => {
                     self.video_timeline = entries;
                     self.video_total_duration = total_duration;
                     for i in 0..num_speakers {
                         self.ensure_video_speaker(i);
                     }
+                    self.name_speakers();
                 }
                 VideoMessage::Done => {
                     if self.video_is_running {
                         self.video_is_running = false;
                         self.video_status = "✅ Transcripción completada.".into();
-                        if let Err(e) = self.save_video_transcript() {
-                            self.video_status = format!("❌ Error al guardar: {:?}", e);
+                        self.remember_voices();
+                        self.start_summary(true);
+                        match self.save_video_transcript() {
+                            Ok(path) => self.video_summary.minute = Some(path),
+                            Err(e) => self.video_status = format!("❌ Error al guardar: {:?}", e),
                         }
+                        let lines = self.video_summary_lines();
+                        self.video_summary.feed(&lines, true);
                     }
                 }
                 VideoMessage::Error(e) => {
                     self.video_is_running = false;
+                    self.video_summary = Summary::default();
                     self.video_status = format!("❌ Error: {}", e);
                 }
                 VideoMessage::DiarizeWarning(w) => {
                     self.video_diarize_warning = w;
                 }
             }
+        }
+
+        self.poll_voices();
+        self.poll_summaries();
+    }
+
+    fn poll_voices(&mut self) {
+        let unlocked = self.voice_memory.poll(self.is_running || self.video_is_running);
+        if unlocked {
+            self.name_speakers();
+            self.remember_voices();
+        }
+    }
+
+    fn name_speakers(&mut self) {
+        if self.settings.voice_memory {
+            self.voice_memory.name_speakers(&self.rt_heard, &mut self.rt_speakers);
+            self.voice_memory.name_speakers(&self.video_heard, &mut self.video_speakers);
+        }
+    }
+
+    /// Guarda las voces con nombre de las transcripciones terminadas.
+    fn remember_voices(&mut self) {
+        if !self.settings.voice_memory {
+            return;
+        }
+        if !self.is_running {
+            self.voice_memory.remember(&mut self.rt_heard, &self.rt_speakers);
+        }
+        if !self.video_is_running {
+            self.voice_memory.remember(&mut self.video_heard, &self.video_speakers);
+        }
+    }
+
+    /// Al empezar a transcribir: pide la contraseña si hay que reconocer voces.
+    fn prepare_voices(&mut self) {
+        let wanted = self.settings.voice_memory && self.diarize_config.enabled;
+        if wanted && self.voice_memory.voices.is_none() && !self.voice_memory.is_busy() {
+            self.voice_memory.unlock();
+        }
+    }
+
+    // ── Resúmenes ─────────────────────────────────────────────────────────
+
+    fn is_summarizing(&self) -> bool {
+        !self.old_summaries.is_empty()
+            || [&self.rt_summary, &self.video_summary, &self.llm_download].iter().any(|s| s.job.is_some())
+    }
+
+    fn poll_summaries(&mut self) {
+        if self.rt_summary.job.is_some() && self.is_running {
+            let lines = self.live_summary_lines();
+            self.rt_summary.feed(&lines, false);
+        }
+        if self.video_summary.job.is_some() && self.video_is_running {
+            let lines = self.video_summary_lines();
+            self.video_summary.feed(&lines, false);
+        }
+        self.rt_summary.poll(&self.rt_speakers);
+        self.video_summary.poll(&self.video_speakers);
+        self.llm_download.poll(&[]);
+        for (summary, speakers) in &mut self.old_summaries {
+            summary.poll(speakers);
+        }
+        self.old_summaries.retain(|(s, _)| s.job.is_some());
+    }
+
+    fn new_summary_job(&self) -> SummaryJob {
+        SummaryJob::start(
+            self.env.data_dir(), llm::model(&self.settings.summary_model), self.settings.summary_timing,
+            summary::language(&self.lang_config), &TURNS,
+        )
+    }
+
+    /// Aparta el resumen de la sesión en vivo o del vídeo antes de empezar otra: sigue su
+    /// curso hasta añadirse a su minuta.
+    fn retire_summary(&mut self, video: bool) {
+        let (summary, speakers) = if video {
+            (&mut self.video_summary, &self.video_speakers)
+        } else {
+            (&mut self.rt_summary, &self.rt_speakers)
+        };
+        let old = std::mem::take(summary);
+        if old.job.is_some() {
+            self.old_summaries.push((old, speakers.clone()));
+        }
+    }
+
+    /// En paralelo, el resumen empieza a la vez que la transcripción.
+    fn start_parallel_summary(&mut self, video: bool) {
+        if self.settings.summary_timing == SummaryTiming::Parallel {
+            self.start_summary(video);
+        }
+    }
+
+    fn start_summary(&mut self, video: bool) {
+        let summary = if video { &self.video_summary } else { &self.rt_summary };
+        if !self.settings.summary || !llm::is_supported() || summary.job.is_some() {
+            return;
+        }
+        let summary = Summary { job: Some(self.new_summary_job()), ..Default::default() };
+        *if video { &mut self.video_summary } else { &mut self.rt_summary } = summary;
+    }
+
+    fn live_summary_lines(&self) -> Vec<String> {
+        self.live_lines.iter()
+            .map(|l| format!("{}: {}", anonymous(l.speaker_id, l.also).unwrap_or_else(|| l.name.clone()), l.text))
+            .collect()
+    }
+
+    fn video_summary_lines(&self) -> Vec<String> {
+        self.video_segments.iter()
+            .map(|s| anonymous(s.speaker_id, s.also).map_or(s.text.clone(), |who| format!("{who}: {}", s.text)))
+            .collect()
+    }
+
+    fn summary_ui(ui: &mut egui::Ui, summary: &Summary, speakers: &[SpeakerInfo]) {
+        if !summary.status.is_empty() {
+            ui.label(&summary.status);
+        }
+        if !summary.text.is_empty() {
+            egui::CollapsingHeader::new("📝 Resumen automático (revísalo: puede contener errores)")
+                .default_open(true)
+                .show(ui, |ui| {
+                    let text = summary::with_names(&summary.text, speakers);
+                    egui::ScrollArea::vertical().id_salt("summary").max_height(220.0).show(ui, |ui| ui.label(&text));
+                    if ui.button("📋 Copiar resumen").clicked() {
+                        ui.ctx().copy_text(text);
+                    }
+                });
         }
     }
 
@@ -300,7 +558,11 @@ impl TranscriptorApp {
         let lang = self.lang_config.clone();
         let diarize = self.diarize_config.clone();
 
+        self.retire_summary(false);
+        self.start_parallel_summary(false);
         self.rt_speakers.clear();
+        self.rt_heard = HeardVoices::default();
+        self.prepare_voices();
 
         thread::spawn(move || {
             if let Err(e) = audio_thread_main(&models_dir, &model, tx.clone(), stop, active, lang, diarize) {
@@ -332,17 +594,26 @@ impl TranscriptorApp {
         self.is_running = false;
         self.is_stopping = false;
         if self.live_lines.is_empty() {
+            self.rt_summary = Summary::default();
             // Conservar el error que explica por qué no hay texto.
             if !self.status_message.starts_with('❌') {
                 self.status_message = "Captura detenida. No se ha detectado voz.".into();
             }
             return;
         }
+        self.remember_voices();
+        self.start_summary(false);
+        let lines = self.live_summary_lines();
+        self.rt_summary.feed(&lines, true);
         let failure = Some(&self.status_message).filter(|s| s.starts_with('❌')).map(|s| format!(" {s}"));
         self.status_message = match self.save_transcript() {
-            Ok(path) => format!(
-                "✅ Captura detenida. Minuta guardada en: {}{}", path.display(), failure.unwrap_or_default()
-            ),
+            Ok(path) => {
+                let message = format!(
+                    "✅ Captura detenida. Minuta guardada en: {}{}", path.display(), failure.unwrap_or_default()
+                );
+                self.rt_summary.minute = Some(path);
+                message
+            }
             Err(e) => format!("⚠️ Captura detenida. Error al guardar minuta: {e:?}"),
         };
     }
@@ -358,21 +629,30 @@ impl TranscriptorApp {
             });
     }
 
-    /// Nombres de los hablantes detectados, editables.
-    fn speaker_editor(ui: &mut egui::Ui, speakers: &mut [SpeakerInfo]) {
+    /// Nombres de los hablantes detectados, editables. Devuelve si se acaba de editar alguno.
+    fn speaker_editor(ui: &mut egui::Ui, speakers: &mut [SpeakerInfo]) -> bool {
+        let mut edited = false;
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("Hablantes:").strong());
             for sp in speakers {
                 ui.colored_label(Self::speaker_color_egui(sp.color), "●");
-                ui.add(
+                let field = ui.add(
                     egui::TextEdit::singleline(&mut sp.label)
                         .desired_width(100.0)
                         .hint_text(format!("Speaker {}", sp.id + 1)),
                 );
+                if field.changed() {
+                    sp.recognized = false;
+                }
+                edited |= field.lost_focus();
+                if sp.recognized {
+                    ui.label("🔓").on_hover_text("Voz reconocida por su huella. Corrige el nombre si no es quien dice.");
+                }
                 ui.add_space(8.0);
             }
         });
+        edited
     }
 
     fn transcriber_ui(&mut self, ui: &mut egui::Ui) {
@@ -412,9 +692,11 @@ impl TranscriptorApp {
             );
         });
 
-        if !self.rt_speakers.is_empty() {
-            Self::speaker_editor(ui, &mut self.rt_speakers);
+        if !self.rt_speakers.is_empty() && Self::speaker_editor(ui, &mut self.rt_speakers) {
+            self.remember_voices();
         }
+        self.voice_status_ui(ui);
+        Self::summary_ui(ui, &self.rt_summary, &self.rt_speakers);
 
         ui.add_space(10.0);
         ui.label("📝 Minuta (Interlocutor) Texto:");
@@ -434,6 +716,11 @@ impl TranscriptorApp {
             });
 
         if ui.button("🗑️ Limpiar").clicked() {
+            if self.is_running {
+                self.rt_summary.sent = 0;
+            } else {
+                self.retire_summary(false);
+            }
             self.live_lines.clear();
         }
     }
@@ -451,6 +738,7 @@ impl TranscriptorApp {
                     && let Some(path) = (self.pick_file)()
                     {
                         self.video_file_path = Some(path.to_string_lossy().to_string());
+                        self.retire_summary(true);
                         self.video_segments.clear();
                         self.video_speakers.clear();
                         self.video_timeline.clear();
@@ -492,6 +780,7 @@ impl TranscriptorApp {
                     }
                     // Actualizar estado inmediatamente en la UI, sin esperar al hilo
                     self.video_rx = None;
+                    self.video_summary = Summary::default();
                     self.video_is_running = false;
                     self.video_progress = 0.0;
                     self.video_status = "⛔ Cancelado por el usuario.".into();
@@ -537,9 +826,13 @@ impl TranscriptorApp {
         }
 
         // ── Speaker labels editables ──────────────────────────────────────
-        if !self.video_speakers.is_empty() && !self.video_is_running {
-            Self::speaker_editor(ui, &mut self.video_speakers);
+        if !self.video_speakers.is_empty() && !self.video_is_running
+            && Self::speaker_editor(ui, &mut self.video_speakers)
+        {
+            self.remember_voices();
         }
+        self.voice_status_ui(ui);
+        Self::summary_ui(ui, &self.video_summary, &self.video_speakers);
 
         ui.separator();
 
@@ -562,7 +855,8 @@ impl TranscriptorApp {
                             && sid < self.video_speakers.len() {
                                 let sp = &self.video_speakers[sid];
                                 let color = Self::speaker_color_egui(sp.color);
-                                ui.colored_label(color, format!("({})", sp.label));
+                                let names = speaker_names(&self.video_speakers, Some(sid), seg.also).unwrap_or_default();
+                                ui.colored_label(color, format!("({names})"));
                             }
 
                         ui.label(&seg.text);
@@ -572,6 +866,12 @@ impl TranscriptorApp {
 
         ui.horizontal(|ui| {
             if ui.button("🗑️ Limpiar").clicked() {
+                if self.video_is_running {
+                    self.video_summary.sent = 0;
+                } else {
+                    self.retire_summary(true);
+                }
+                self.video_heard = HeardVoices::default();
                 self.video_segments.clear();
                 self.video_speakers.clear();
                 self.video_timeline.clear();
@@ -655,6 +955,10 @@ impl TranscriptorApp {
             }
         });
 
+        self.retire_summary(true);
+        self.start_parallel_summary(true);
+        self.video_heard = HeardVoices::default();
+        self.prepare_voices();
         self.video_is_running = true;
         self.video_segments.clear();
         self.video_speakers.clear();
@@ -699,12 +1003,14 @@ impl TranscriptorApp {
         content.push_str("\n---\n\n");
 
         for seg in &self.video_segments {
-            let speaker_label = seg.speaker_id
-                .and_then(|sid| self.video_speakers.get(sid))
-                .map(|sp| format!(" ({})", sp.label))
+            let speaker_label = speaker_names(&self.video_speakers, seg.speaker_id, seg.also)
+                .map(|names| format!(" ({names})"))
                 .unwrap_or_default();
 
             content.push_str(&format!("[{}]{} {}\n", seg.timestamp, speaker_label, seg.text));
+        }
+        if !self.video_summary.text.is_empty() {
+            content.push_str(&summary::section(&self.video_summary.text, &self.video_speakers));
         }
 
         std::fs::write(&output_path, content)?;
@@ -713,7 +1019,144 @@ impl TranscriptorApp {
 
     // ── Pestaña: Configuración ─────────────────────────────────────────────
 
+    fn save_settings(&mut self) {
+        if let Err(e) = self.settings.save(&self.env.data_dir()) {
+            self.status_message = format!("❌ No se pudieron guardar los ajustes: {e:#}");
+        }
+    }
+
+    /// Estado del recuerdo de voces en las pestañas de transcripción.
+    fn voice_status_ui(&mut self, ui: &mut egui::Ui) {
+        if !self.settings.voice_memory || !self.diarize_config.enabled {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            if self.voice_memory.voices.is_none() && !self.voice_memory.is_busy()
+                && ui.button("🔑 Desbloquear huellas de voz").clicked()
+            {
+                self.voice_memory.unlock();
+            }
+            ui.label(&self.voice_memory.status);
+        });
+    }
+
+    fn hint(ui: &mut egui::Ui, text: &str) {
+        ui.label(egui::RichText::new(text).small().color(egui::Color32::GRAY));
+    }
+
+    fn voice_settings_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("🔒 Recuerdo de voces").strong());
+        ui.add_space(4.0);
+        if ui.checkbox(&mut self.settings.voice_memory, "Recordar las voces a las que ponga nombre").changed() {
+            if !self.settings.voice_memory {
+                self.voice_memory.lock();
+            }
+            self.save_settings();
+        }
+        Self::hint(ui,
+            "Reconoce en próximas reuniones a quien hayas puesto nombre. Necesita la diferenciación de voces.\n\
+             Guarda una huella numérica, nunca audio, cifrada y accesible solo con la contraseña de este equipo.\n\
+             Es un dato biométrico: informa a las personas y pide su consentimiento antes de activarlo.");
+        ui.horizontal(|ui| {
+            ui.label("Borrar una huella si no se vuelve a oír esa voz en");
+            let days = ui.add(egui::Slider::new(&mut self.settings.voice_days, 1..=MAX_VOICE_DAYS).suffix(" días"));
+            if days.drag_stopped() || (days.changed() && !days.dragged()) {
+                self.voice_memory.set_days(self.settings.voice_days);
+                self.save_settings();
+            }
+        });
+
+        ui.add_enabled_ui(!self.voice_memory.is_busy(), |ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.voice_memory.query)
+                        .desired_width(160.0)
+                        .hint_text("Nombre"),
+                );
+                let label = if self.voice_memory.query.trim().is_empty() {
+                    "Borrar todas las huellas de voz"
+                } else {
+                    "Eliminar esta huella de voz"
+                };
+                if ui.button(label).clicked() {
+                    self.voice_memory.delete();
+                }
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("Huellas guardadas: {}", self.voice_memory.count));
+            if self.voice_memory.voices.is_some() {
+                if ui.button("🔒 Bloquear").clicked() {
+                    self.voice_memory.lock();
+                }
+            } else if self.voice_memory.count > 0
+                && ui.add_enabled(!self.voice_memory.is_busy(), egui::Button::new("🔑 Ver nombres")).clicked()
+            {
+                self.voice_memory.unlock();
+            }
+            for v in self.voice_memory.voices.iter().flatten() {
+                ui.label(format!("• {} ({} d)", v.name, v.days_left(unix_now(), self.settings.voice_days)));
+            }
+        });
+        ui.label(&self.voice_memory.status);
+    }
+
+    fn summary_settings_ui(&mut self, ui: &mut egui::Ui, supported: bool) {
+        ui.label(egui::RichText::new("📝 Resumen con acuerdos y tareas").strong());
+        ui.add_space(4.0);
+        if !supported {
+            ui.label("No disponible en este tipo de equipo.");
+            return;
+        }
+        let before = self.settings.clone();
+        ui.checkbox(&mut self.settings.summary, "Añadir un resumen automático al final de la minuta");
+        let model = llm::model(&self.settings.summary_model);
+        ui.horizontal(|ui| {
+            ui.label("Modelo:");
+            egui::ComboBox::from_id_salt("llm").selected_text(model.label).width(240.0).show_ui(ui, |ui| {
+                for m in &llm::MODELS {
+                    ui.selectable_value(&mut self.settings.summary_model, m.id.into(), m.label);
+                }
+            });
+        });
+        let model = llm::model(&self.settings.summary_model);
+        let downloaded = llm::is_downloaded(&self.env.data_dir(), model);
+        ui.label(format!(
+            "💾 {}: ocupa {:.1} GB de disco y usa unos {:.1} GB de RAM mientras redacta. \
+             Funciona en este equipo: el texto no sale de él.",
+            if downloaded { "Ya descargado en local" } else { "Es una descarga en local" }, model.disk_gb, model.ram_gb,
+        ));
+        ui.radio_value(
+            &mut self.settings.summary_timing, SummaryTiming::Parallel,
+            format!("En paralelo: resume mientras transcribe (suma sus {:.1} GB a la RAM de Whisper)", model.ram_gb),
+        );
+        ui.radio_value(
+            &mut self.settings.summary_timing, SummaryTiming::Serial,
+            "En serie: espera a terminar y a liberar la RAM de Whisper (para equipos justos de memoria)",
+        );
+        if self.llm_download.job.is_some() {
+            if ui.button("Cancelar descarga").clicked() {
+                self.llm_download = Summary::default();
+            }
+        } else if !downloaded && ui.button("📥 Descargar ahora").clicked() {
+            let mut job = self.new_summary_job();
+            job.finish();
+            self.llm_download.job = Some(job);
+        }
+        if !self.llm_download.status.is_empty() {
+            let done = downloaded && self.llm_download.job.is_none();
+            ui.label(if done { "✅ Modelo listo" } else { &self.llm_download.status });
+        }
+        if self.settings != before {
+            self.save_settings();
+        }
+    }
+
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().id_salt("settings").show(ui, |ui| self.settings_content(ui));
+    }
+
+    fn settings_content(&mut self, ui: &mut egui::Ui) {
         ui.heading("⚙️ Configuración de Interlocutores y Audio");
         ui.separator();
 
@@ -825,6 +1268,14 @@ impl TranscriptorApp {
         ui.add_space(10.0);
         ui.separator();
 
+        self.voice_settings_ui(ui);
+        ui.add_space(10.0);
+        ui.separator();
+
+        ui.add_enabled_ui(!self.is_running && !self.video_is_running, |ui| self.summary_settings_ui(ui, llm::is_supported()));
+        ui.add_space(10.0);
+        ui.separator();
+
         // ── Loopback ──────────────────────────────────────────────────────
         ui.horizontal(|ui| {
             if ui.button("📊 Configurar Captura de Salida").clicked() {
@@ -865,7 +1316,7 @@ impl TranscriptorApp {
         let output_devices = &self.all_output_devices;
         let mut to_remove: Option<usize> = None;
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        ui.vertical(|ui| {
             for (idx, profile) in self.interlocutors.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut profile.is_active, "");
@@ -1023,8 +1474,8 @@ impl TranscriptorApp {
 
     /// «Interlocutor/Hablante» de una línea en vivo.
     fn line_author(&self, line: &LiveLine) -> String {
-        match line.speaker_id.and_then(|s| self.rt_speakers.get(s)) {
-            Some(speaker) => format!("{}/{}", line.name, speaker.label),
+        match speaker_names(&self.rt_speakers, line.speaker_id, line.also) {
+            Some(names) => format!("{}/{names}", line.name),
             None => line.name.clone(),
         }
     }
@@ -1078,6 +1529,7 @@ impl TranscriptorApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diarize::Correction;
     use egui_kittest::{Harness, kittest::{NodeT, Queryable}};
     use std::sync::mpsc::Sender;
 
@@ -1134,11 +1586,11 @@ mod tests {
     }
 
     fn line(id: u64, text: &str, speaker_id: Option<usize>) -> AudioMessage {
-        AudioMessage::Line { id, name: "Sala".into(), text: text.into(), speaker_id }
+        AudioMessage::Line { id, name: "Sala".into(), text: text.into(), speaker_id, also: None }
     }
 
     fn segment(text: &str, speaker_id: Option<usize>) -> VideoMessage {
-        VideoMessage::Segment { timestamp: "00:01".into(), time_secs: 1.0, duration_secs: 1.0, text: text.into(), speaker_id }
+        VideoMessage::Segment { timestamp: "00:01".into(), time_secs: 1.0, duration_secs: 1.0, text: text.into(), speaker_id, also: None }
     }
 
     /// Contenido de las minutas guardadas.
@@ -1150,7 +1602,7 @@ mod tests {
 
     /// Espera a que el hilo de trabajo termine.
     fn wait(h: &mut App, done: impl Fn(&TranscriptorApp) -> bool) {
-        let limit = std::time::Instant::now() + Duration::from_secs(60);
+        let limit = std::time::Instant::now() + Duration::from_secs(30);
         while !done(h.state()) {
             assert!(std::time::Instant::now() < limit, "el hilo de trabajo no responde");
             thread::sleep(Duration::from_millis(20));
@@ -1186,7 +1638,9 @@ mod tests {
         tx.send(line(2, "Hola", Some(0))).unwrap();
         tx.send(line(3, "Sin voz", None)).unwrap();
         // La línea 2 era de otra persona; la 99 ya no existe.
-        tx.send(AudioMessage::Speakers(vec![(2, 1), (99, 1)])).unwrap();
+        tx.send(AudioMessage::Speakers(vec![
+            Correction { line: 2, speaker: 1, also: None }, Correction { line: 99, speaker: 1, also: None },
+        ])).unwrap();
         steps(&mut h);
         h.get_by_label("(Sala/Speaker 2)");
         h.get_by_label("(Sala)");
@@ -1446,5 +1900,276 @@ mod tests {
     fn default_app_uses_this_computer() {
         let app = TranscriptorApp::default();
         assert!(!app.output_dir.is_empty() && !app.model_name.is_empty());
+    }
+
+    // ── Ajustes nuevos ────────────────────────────────────────────────────
+
+    use crate::diarize::SpeakerVoice;
+    use crate::voice_memory::tests::memory;
+
+    /// Sustituye el almacén de claves y la contraseña del sistema por otros simulados.
+    fn fake_voice_memory(dir: &tempfile::TempDir, h: &mut App) {
+        h.state_mut().voice_memory = memory(dir.path()).0;
+        h.state_mut().diarize_config.enabled = true;
+    }
+
+    /// Cuadro de texto con ese contenido.
+    fn name_field<'a>(h: &'a App, value: &str) -> egui_kittest::Node<'a> {
+        h.get_all_by_role(egui::accesskit::Role::TextInput).find(|n| n.value().as_deref() == Some(value)).expect(value)
+    }
+
+    fn voices(who: &[usize]) -> Vec<SpeakerVoice> {
+        who.iter().enumerate().map(|(speaker, &w)| SpeakerVoice {
+            speaker, embedding: crate::diarize::tests::voice(w, 0), windows: 30,
+        }).collect()
+    }
+
+    #[test]
+    fn voice_memory_is_optional_and_works_across_sessions() {
+        let (dir, mut h) = app();
+        fake_voice_memory(&dir, &mut h);
+        assert!(!h.state().settings.voice_memory && !h.state().settings.summary, "desactivados por defecto");
+        click(&mut h, "Configuración");
+        click(&mut h, "Recordar las voces");
+        assert!(Settings::load(dir.path()).voice_memory, "el ajuste se conserva");
+
+        // Primera reunión: se pone nombre a una voz.
+        click(&mut h, "Transcripción");
+        click(&mut h, "Desbloquear huellas");
+        wait(&mut h, |a| a.voice_memory.voices.is_some());
+        let tx = feed_audio(&mut h);
+        tx.send(line(1, "Hola", Some(0))).unwrap();
+        tx.send(line(2, "Buenas", Some(1))).unwrap();
+        tx.send(AudioMessage::Voices(voices(&[0, 1]))).unwrap();
+        steps(&mut h);
+        h.state_mut().rt_speakers[0].label = "Ana".into();
+        tx.send(AudioMessage::Finished).unwrap();
+        steps(&mut h);
+        wait(&mut h, |a| a.voice_memory.count == 1);
+
+        // Otra persona recibe nombre después, escribiéndolo en su cuadro.
+        name_field(&h, "Speaker 2").click();
+        steps(&mut h);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        name_field(&h, "Speaker 2").type_text("Luis");
+        steps(&mut h);
+        h.key_press(egui::Key::Tab);
+        steps(&mut h);
+        assert_eq!(h.state().rt_speakers[1].label, "Luis");
+        wait(&mut h, |a| a.voice_memory.count == 2);
+
+        // En un vídeo posterior se reconoce a las dos.
+        click(&mut h, "Vídeo");
+        let tx = feed_video(&mut h);
+        tx.send(VideoMessage::Voices(voices(&[1, 0, 5]))).unwrap();
+        tx.send(VideoMessage::Timeline { entries: vec![], num_speakers: 3, total_duration: 9.0 }).unwrap();
+        tx.send(VideoMessage::Segment {
+            timestamp: "00:01".into(), time_secs: 1.0, duration_secs: 1.0, text: "¡Qué va!".into(),
+            speaker_id: Some(0), also: Some(1),
+        }).unwrap();
+        tx.send(VideoMessage::Done).unwrap();
+        steps(&mut h);
+        h.get_by_label("(Luis + Ana)");
+        let labels: Vec<_> = h.state().video_speakers.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, ["Luis", "Ana", "Speaker 3"]);
+        name_field(&h, "Speaker 3").click();
+        steps(&mut h);
+        h.key_press(egui::Key::Tab);
+        steps(&mut h);
+
+        // Ajustes: ver, borrar una, borrar todas.
+        wait(&mut h, |a| !a.voice_memory.is_busy());
+        click(&mut h, "Configuración");
+        h.get_by_label_contains("• Ana (7 d)");
+        h.get_by_label("Borrar todas las huellas de voz");
+        h.state_mut().voice_memory.query = "Ana".into();
+        steps(&mut h);
+        click(&mut h, "Eliminar esta huella de voz");
+        wait(&mut h, |a| a.voice_memory.count == 1);
+        click(&mut h, "🔒 Bloquear");
+        assert!(h.state().voice_memory.voices.is_none());
+        click(&mut h, "Ver nombres");
+        wait(&mut h, |a| a.voice_memory.voices.is_some());
+        h.state_mut().voice_memory.query.clear();
+        steps(&mut h);
+        click(&mut h, "Borrar todas las huellas de voz");
+        wait(&mut h, |a| a.voice_memory.count == 0);
+
+        // Caducidad.
+        h.get_all_by_role(egui::accesskit::Role::Slider).last().unwrap().focus();
+        steps(&mut h);
+        h.key_press(egui::Key::ArrowLeft);
+        steps(&mut h);
+        assert_eq!(Settings::load(dir.path()).voice_days, 6);
+
+        // Al desactivarlo se bloquea y no se guarda nada más.
+        click(&mut h, "Recordar las voces");
+        assert!(h.state().voice_memory.voices.is_none());
+        h.state_mut().remember_voices();
+        assert_eq!(h.state().voice_memory.count, 0);
+    }
+
+    #[test]
+    fn password_is_requested_when_starting_with_voice_memory() {
+        let (dir, mut h) = app();
+        fake_voice_memory(&dir, &mut h);
+        h.state_mut().settings.voice_memory = true;
+        h.state_mut().prepare_voices();
+        assert!(h.state().voice_memory.is_busy());
+        wait(&mut h, |a| a.voice_memory.voices.is_some());
+    }
+
+    #[test]
+    fn overlapped_lines_show_both_people() {
+        let (_dir, mut h) = app();
+        let tx = feed_audio(&mut h);
+        tx.send(AudioMessage::Line {
+            id: 1, name: "Sala".into(), text: "Sí, sí".into(), speaker_id: Some(0), also: Some(1),
+        }).unwrap();
+        steps(&mut h);
+        h.get_by_label("(Sala/Speaker 1 + Speaker 2)");
+        tx.send(AudioMessage::Speakers(vec![Correction { line: 1, speaker: 1, also: None }])).unwrap();
+        steps(&mut h);
+        h.get_by_label("(Sala/Speaker 2)");
+    }
+
+    #[test]
+    fn summaries_explain_when_they_cannot_run() {
+        let (_dir, mut h) = app();
+        h.state_mut().rt_summary.job = Some(SummaryJob::spawn(|_, _, _| panic!("fallo simulado")));
+        wait(&mut h, |a| a.rt_summary.job.is_none());
+        assert!(h.state().rt_summary.status.contains("interrumpido"));
+
+        egui::__run_test_ui(|ui| h.state_mut().summary_settings_ui(ui, false));
+        assert!(!h.state().settings.summary);
+    }
+
+    #[test]
+    fn settings_that_cannot_be_saved_are_reported() {
+        let (dir, mut h) = app();
+        std::fs::create_dir(dir.path().join(crate::settings::FILE)).unwrap();
+        h.state_mut().save_settings();
+        assert!(h.state().status_message.contains("ajustes"));
+    }
+
+    #[cfg(target_os = "linux")]
+    mod summaries {
+        use super::*;
+
+        fn with_summary(timing: SummaryTiming) -> (tempfile::TempDir, App) {
+            let (dir, mut h) = app();
+            llm::tests::install_fake(dir.path());
+            h.state_mut().settings.summary = true;
+            h.state_mut().settings.summary_timing = timing;
+            (dir, h)
+        }
+
+        #[test]
+        fn settings_always_state_the_cost() {
+            let (dir, mut h) = app();
+            click(&mut h, "Configuración");
+            h.get_by_label_contains("Es una descarga en local: ocupa 2.9 GB de disco y usa unos 3.5 GB de RAM");
+            assert_eq!(h.state().settings.summary_timing, SummaryTiming::Parallel);
+            choose(&mut h, llm::MODELS[0].label, llm::MODELS[1].label);
+            h.get_by_label_contains("ocupa 1.4 GB de disco y usa unos 1.7 GB");
+            click(&mut h, "Añadir un resumen");
+            click(&mut h, "En serie");
+            let saved = Settings::load(dir.path());
+            assert!(saved.summary && saved.summary_timing == SummaryTiming::Serial);
+
+            // Descarga anticipada: se cancela, y con todo instalado ya no hace falta.
+            h.state_mut().llm_download.job = Some(SummaryJob::spawn(|_, _, stop| {
+                while !llm::stopped(stop) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Ok(String::new())
+            }));
+            steps(&mut h);
+            click(&mut h, "Cancelar descarga");
+            assert!(h.state().llm_download.job.is_none());
+            // Una carpeta de modelos imposible: el fallo se explica sin salir a la red.
+            std::fs::write(dir.path().join("llm"), "").unwrap();
+            click(&mut h, "Descargar ahora");
+            wait(&mut h, |a| a.llm_download.job.is_none());
+            steps(&mut h);
+            h.get_by_label_contains("No se ha podido");
+            std::fs::remove_file(dir.path().join("llm")).unwrap();
+            llm::tests::install_fake(dir.path());
+            steps(&mut h);
+            h.get_by_label("✅ Modelo listo");
+            h.get_by_label_contains("Ya descargado en local");
+        }
+
+        #[test]
+        fn live_summary_is_added_to_the_minute_with_names() {
+            let (dir, mut h) = with_summary(SummaryTiming::Parallel);
+            h.state_mut().start_parallel_summary(false);
+            let tx = feed_audio(&mut h);
+            let long = "palabra ".repeat(400);
+            for i in 0..30 {
+                tx.send(line(i, &long, Some(0))).unwrap();
+            }
+            steps(&mut h);
+            assert!(h.state().rt_summary.sent > 0, "en paralelo se envía mientras se transcribe");
+            h.state_mut().rt_speakers[0].label = "Ana".into();
+            tx.send(AudioMessage::Finished).unwrap();
+            wait(&mut h, |a| !a.rt_summary.text.is_empty());
+            steps(&mut h);
+            assert!(saved(&dir)[0].contains("## Resumen automático"));
+            assert!(saved(&dir)[0].contains("Ana saluda"), "{}", saved(&dir)[0]);
+            click(&mut h, "Copiar resumen");
+
+            // Limpiar durante la captura empieza de nuevo; en reposo lo retira.
+            h.state_mut().rt_summary.sent = 9;
+            h.state_mut().is_running = true;
+            steps(&mut h);
+            click(&mut h, "Limpiar");
+            assert_eq!(h.state().rt_summary.sent, 0);
+            h.state_mut().is_running = false;
+            steps(&mut h);
+            click(&mut h, "Limpiar");
+            assert!(h.state().rt_summary.text.is_empty());
+        }
+
+        #[test]
+        fn a_new_session_does_not_lose_the_previous_summary() {
+            let (dir, mut h) = with_summary(SummaryTiming::Serial);
+            click(&mut h, "Vídeo");
+            let tx = feed_video(&mut h);
+            tx.send(segment("Hola", Some(0))).unwrap();
+            tx.send(segment("Sin voz", None)).unwrap();
+            steps(&mut h);
+            h.state_mut().video_speakers[0].label = "Ana".into();
+            tx.send(VideoMessage::Done).unwrap();
+            steps(&mut h);
+            h.state_mut().retire_summary(true);
+            h.state_mut().video_speakers.clear();
+            wait(&mut h, |a| a.old_summaries.is_empty());
+            assert!(saved(&dir)[0].contains("Ana saluda"));
+
+            // En el vídeo actual, «Guardar» también incluye el resumen.
+            h.state_mut().video_summary.text = "### Resumen\nSpeaker 1 opina".into();
+            let path = h.state().save_video_transcript().unwrap();
+            assert!(std::fs::read_to_string(path).unwrap().contains("opina"));
+            h.state_mut().video_is_running = true;
+            h.state_mut().video_summary.sent = 5;
+            steps(&mut h);
+            click(&mut h, "Limpiar");
+            assert_eq!(h.state().video_summary.sent, 0);
+        }
+
+        #[test]
+        fn parallel_video_and_missing_minute() {
+            let (dir, mut h) = with_summary(SummaryTiming::Parallel);
+            h.state_mut().start_parallel_summary(true);
+            let tx = feed_video(&mut h);
+            tx.send(segment("Hola", None)).unwrap();
+            steps(&mut h);
+            tx.send(VideoMessage::Done).unwrap();
+            steps(&mut h);
+            h.state_mut().video_summary.minute = Some(dir.path().join("no/existe.md"));
+            wait(&mut h, |a| !a.video_summary.text.is_empty());
+            assert!(h.state().video_summary.status.contains("No se pudo añadir"));
+        }
     }
 }

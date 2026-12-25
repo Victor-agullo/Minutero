@@ -2,9 +2,11 @@
 
 use anyhow::{Result, anyhow};
 use std::path::Path;
+use std::sync::Arc;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState};
 
 use crate::data::{LanguageConfig, WHISPER_SAMPLE_RATE};
+use crate::turns::{TURNS, WhisperTurn};
 
 /// Palabra con sus tiempos en segundos, relativos al audio transcrito.
 /// `text` conserva el espacio inicial, así que concatenar palabras da la frase.
@@ -22,21 +24,23 @@ pub trait Transcriber {
 
 pub struct WhisperModel {
     ctx: WhisperContext,
+    _turn: Arc<WhisperTurn>,
 }
 
 impl WhisperModel {
     pub fn load(path: &Path) -> Result<Self> {
+        let turn = TURNS.whisper();
         // Usa la GPU si el binario se compiló con soporte para ella.
         let params = WhisperContextParameters { use_gpu: true, ..Default::default() };
         let ctx = WhisperContext::new_with_params(path, params)
             .map_err(|e| anyhow!("Error cargando el modelo {}: {e:?}", path.display()))?;
-        Ok(Self { ctx })
+        Ok(Self { ctx, _turn: Arc::new(turn) })
     }
 
     /// Crea una sesión. Todas comparten los pesos del modelo en memoria.
     pub fn session(&self, lang: &LanguageConfig) -> Result<WhisperSession> {
         let state = self.ctx.create_state().map_err(|e| anyhow!("Error creando estado: {e:?}"))?;
-        Ok(WhisperSession { state, lang: lang.clone(), eot: self.ctx.token_eot() })
+        Ok(WhisperSession { state, lang: lang.clone(), eot: self.ctx.token_eot(), _turn: self._turn.clone() })
     }
 }
 
@@ -45,6 +49,9 @@ pub struct WhisperSession {
     lang: LanguageConfig,
     /// Los identificadores a partir de este son marcas especiales, no texto.
     eot: i32,
+    /// La sesión mantiene vivo el modelo. Se declara al final para ceder el turno cuando
+    /// ya se ha liberado la memoria: entonces puede empezar un resumen en serie.
+    _turn: Arc<WhisperTurn>,
 }
 
 impl Transcriber for WhisperSession {

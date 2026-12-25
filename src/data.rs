@@ -1,4 +1,7 @@
 use std::sync::mpsc::Sender;
+
+use crate::diarize::{Correction, SpeakerVoice};
+
 pub const WHISPER_SAMPLE_RATE: u32 = 16000;
 
 // ── Tipos de fuente de audio ──────────────────────────────────────────────
@@ -124,6 +127,8 @@ pub struct SpeakerInfo {
     pub label: String,
     /// Color RGB.
     pub color: (u8, u8, u8),
+    /// El nombre lo ha puesto el programa al reconocer la voz.
+    pub recognized: bool,
 }
 
 /// Paleta de colores distinguibles para hablantes.
@@ -145,8 +150,29 @@ impl SpeakerInfo {
             id,
             label: format!("Speaker {}", id + 1),
             color,
+            recognized: false,
         }
     }
+
+    /// Conserva el nombre provisional («Speaker 1»).
+    pub fn is_unnamed(&self) -> bool {
+        self.label == Self::new(self.id).label
+    }
+
+    /// El usuario le ha puesto nombre.
+    pub fn is_named(&self) -> bool {
+        !self.recognized && !self.label.trim().is_empty() && !self.is_unnamed()
+    }
+}
+
+/// «Ana», o «Ana + Luis» si hablan a la vez.
+pub fn speaker_names(speakers: &[SpeakerInfo], speaker: Option<usize>, also: Option<usize>) -> Option<String> {
+    let name = |id: Option<usize>| id.and_then(|id| speakers.get(id)).map(|s| s.label.as_str());
+    let first = name(speaker)?;
+    Some(match name(also) {
+        Some(second) => format!("{first} + {second}"),
+        None => first.into(),
+    })
 }
 
 // ── Segmento de transcripción (con speaker) ──────────────────────────────
@@ -165,6 +191,8 @@ pub struct TranscriptSegment {
     pub text: String,
     /// ID de hablante (None si la diarización está desactivada).
     pub speaker_id: Option<usize>,
+    /// Segunda persona que habla a la vez.
+    pub also: Option<usize>,
 }
 
 /// Línea de la transcripción en vivo.
@@ -175,6 +203,8 @@ pub struct LiveLine {
     pub name: String,
     pub text: String,
     pub speaker_id: Option<usize>,
+    /// Segunda persona que habla a la vez.
+    pub also: Option<usize>,
 }
 
 // ── Entrada de timeline de diarización ────────────────────────────────────
@@ -195,11 +225,14 @@ pub enum AudioMessage {
         name: String,
         text: String,
         speaker_id: Option<usize>,
+        also: Option<usize>,
     },
-    /// Correcciones de hablante `(id de línea, hablante)` sobre líneas ya enviadas.
-    Speakers(Vec<(u64, usize)>),
+    /// Correcciones de hablante sobre líneas ya enviadas.
+    Speakers(Vec<Correction>),
+    /// Voz media de cada hablante hasta ahora.
+    Voices(Vec<SpeakerVoice>),
     Error(String),
-    /// Se ha transcrito todo el audio capturado; no llegarán más mensajes.
+    /// Se ha transcrito todo el audio y liberado la memoria; no llegarán más mensajes.
     Finished,
 }
 
@@ -215,13 +248,17 @@ pub enum VideoMessage {
         duration_secs: f64,
         text: String,
         speaker_id: Option<usize>,
+        also: Option<usize>,
     },
+    /// Voz media de cada hablante.
+    Voices(Vec<SpeakerVoice>),
     /// Timeline de diarización (para la visualización).
     Timeline {
         entries: Vec<TimelineEntry>,
         num_speakers: usize,
         total_duration: f64,
     },
+    /// Archivo transcrito y memoria liberada.
     Done,
     Error(String),
     /// Aviso de diarización — se muestra persistentemente, no lo sobreescribe el progreso de Whisper.
@@ -264,5 +301,13 @@ mod tests {
         assert_eq!(SpeakerInfo::new(0).label, "Speaker 1");
         assert_ne!(SpeakerInfo::new(0).color, SpeakerInfo::new(1).color);
         assert_eq!(SpeakerInfo::new(8).color, SpeakerInfo::new(0).color);
+
+        let mut speakers = vec![SpeakerInfo::new(0), SpeakerInfo::new(1)];
+        assert!(!speakers[0].is_named());
+        speakers[0].label = "Ana".into();
+        assert!(speakers[0].is_named());
+        assert_eq!(speaker_names(&speakers, Some(0), Some(1)).unwrap(), "Ana + Speaker 2");
+        assert_eq!(speaker_names(&speakers, Some(0), None).unwrap(), "Ana");
+        assert!(speaker_names(&speakers, None, Some(1)).is_none());
     }
 }

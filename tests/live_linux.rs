@@ -66,10 +66,11 @@ chmod +x pactl parecord"#,
                 println!("[{speaker_id:?}] {text}");
                 lines.push((id, text, speaker_id));
             }
-            AudioMessage::Speakers(changes) => for (id, speaker) in changes {
-                println!("  corrección: línea {id} → {speaker}");
-                lines.iter_mut().filter(|l| l.0 == id).for_each(|l| l.2 = Some(speaker));
+            AudioMessage::Speakers(changes) => for c in changes {
+                println!("  corrección: {c:?}");
+                lines.iter_mut().filter(|l| l.0 == c.line).for_each(|l| l.2 = Some(c.speaker));
             },
+            AudioMessage::Voices(voices) => assert!(!voices.is_empty()),
             AudioMessage::Status(s) => {
                 println!("  · {s}");
                 if s.contains("Escuchando") && !stop.load(Ordering::Relaxed) {

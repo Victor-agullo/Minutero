@@ -14,6 +14,7 @@ use crate::data::{
 };
 use crate::diarize::{Embedder, OnnxEmbedder, SpeakerTracker, Speakers, Turn, split_by_speaker, voice_windows};
 use crate::models;
+use crate::overlap::OverlapDetector;
 use crate::resample::{Resampler, to_mono};
 use crate::segmenter::{Segmenter, Utterance};
 
@@ -23,6 +24,7 @@ const LAG_WARNING_SECS: f64 = 20.0;
 /// para que «Speaker 1» sea la misma persona en todas ellas.
 struct Diarizer {
     embedder: Box<dyn Embedder>,
+    overlaps: Option<OverlapDetector>,
     tracker: SpeakerTracker,
 }
 
@@ -51,10 +53,19 @@ pub fn audio_thread_main(
     let whisper_path = models::ensure_whisper(models_dir, model_name, &status)?;
 
     let mut embedder: Option<Box<dyn Embedder>> = None;
+    let mut overlaps = None;
     if diarize.enabled {
         status("Cargando modelo de hablantes...".into());
         match models::ensure_speaker_model(models_dir, &status).and_then(|p| OnnxEmbedder::load(&p)) {
-            Ok(e) => embedder = Some(Box::new(e)),
+            Ok(e) => {
+                embedder = Some(Box::new(e));
+                match models::ensure_overlap_model(models_dir, &status).and_then(|p| OverlapDetector::load(&p)) {
+                    Ok(o) => overlaps = Some(o),
+                    Err(e) => {
+                        let _ = tx.send(AudioMessage::Error(format!("No se marcarán las voces superpuestas: {e:#}")));
+                    }
+                }
+            }
             Err(e) => {
                 let _ = tx.send(AudioMessage::Error(format!("Se transcribirá sin identificar hablantes: {e:#}")));
             }
@@ -68,7 +79,7 @@ pub fn audio_thread_main(
         tx: tx.clone(),
         stop: &stop,
         diarizer: embedder.map(|embedder| {
-            Mutex::new(Diarizer { embedder, tracker: SpeakerTracker::new(Speakers::for_live(&diarize)) })
+            Mutex::new(Diarizer { embedder, overlaps, tracker: SpeakerTracker::new(Speakers::for_live(&diarize)) })
         }),
         next_id: AtomicU64::new(0),
         max_lag: LAG_WARNING_SECS,
@@ -78,6 +89,8 @@ pub fn audio_thread_main(
         if session.diarizer.is_some() { " [hablantes ON]" } else { "" },
     );
     run_sources(&session, &profiles, &details, &capture::open, &|| Ok(Box::new(whisper.session(&lang)?)));
+    // Primero se libera la memoria: al recibir el aviso puede empezar el resumen.
+    drop((session, whisper));
     let _ = tx.send(AudioMessage::Finished);
     Ok(())
 }
@@ -170,7 +183,12 @@ impl Session<'_> {
         };
         let turns: Vec<Turn> = match diarizer.as_deref_mut() {
             Some(d) => match voice_windows(d.embedder.as_mut(), &utterance.samples, &mut |_| true) {
-                Ok(windows) => d.tracker.add(utterance_id, windows),
+                Ok(windows) => {
+                    if let Some(detector) = &mut d.overlaps {
+                        d.tracker.add_overlaps(utterance_id, detector.detect(&utterance.samples, &|| false).unwrap_or_default());
+                    }
+                    d.tracker.add(utterance_id, windows)
+                }
                 Err(e) => {
                     self.tx.send(AudioMessage::Status(format!("⚠️ Hablante no identificado: {e:#}")))?;
                     vec![]
@@ -181,11 +199,9 @@ impl Session<'_> {
 
         for piece in split_by_speaker(&words, &turns) {
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            if let Some(d) = diarizer.as_deref_mut() {
-                d.tracker.track_line(id, utterance_id, &piece);
-            }
+            let also = diarizer.as_deref_mut().and_then(|d| d.tracker.track_line(id, utterance_id, &piece));
             self.tx.send(AudioMessage::Line {
-                id, name: name.into(), text: piece.text, speaker_id: piece.speaker,
+                id, name: name.into(), text: piece.text, speaker_id: piece.speaker, also,
             })?;
         }
         if let Some(d) = diarizer.as_deref_mut() {
@@ -193,6 +209,7 @@ impl Session<'_> {
             if !corrections.is_empty() {
                 self.tx.send(AudioMessage::Speakers(corrections))?;
             }
+            self.tx.send(AudioMessage::Voices(d.tracker.voices()))?;
         }
         Ok(())
     }
@@ -257,6 +274,7 @@ mod tests {
             stop: &stop,
             diarizer: diarize.then(|| Mutex::new(Diarizer {
                 embedder: Box::new(FakeEmbedder),
+                overlaps: None,
                 tracker: SpeakerTracker::new(Speakers::Auto { threshold: DEFAULT_COSINE_THRESHOLD }),
             })),
             next_id: AtomicU64::new(0),
@@ -338,7 +356,7 @@ mod tests {
         }
         let msgs = run(audio, true, true);
         assert_eq!(lines(&msgs)[1].1, Some(0));
-        assert!(msgs.iter().any(|m| matches!(m, AudioMessage::Speakers(c) if c.iter().all(|c| c.1 == 1))));
+        assert!(msgs.iter().any(|m| matches!(m, AudioMessage::Speakers(c) if c.iter().all(|c| c.speaker == 1))));
     }
 
     #[test]
@@ -398,10 +416,15 @@ mod tests {
         std::fs::copy(fixtures.join("ggml-test-tiny.bin"), dir.path().join("ggml-test.bin")).unwrap();
         std::fs::copy(fixtures.join("embed_time_first.onnx"), dir.path().join(models::SPEAKER_MODEL_FILE)).unwrap();
 
+        std::fs::copy(fixtures.join("overlap.onnx"), dir.path().join(models::OVERLAP_MODEL_FILE)).unwrap();
+
         // El perfil no tiene dispositivo: error de esa fuente, pero la sesión acaba bien.
         let msgs: Vec<_> = start(dir.path(), true).iter().collect();
         assert!(errors(&msgs)[0].contains("nombre técnico"));
         assert!(matches!(msgs.last(), Some(AudioMessage::Finished)));
+
+        std::fs::write(dir.path().join(models::OVERLAP_MODEL_FILE), "x").unwrap();
+        assert!(errors(&start(dir.path(), true).iter().collect::<Vec<_>>())[0].contains("superpuestas"));
 
         // Modelo de voces corrupto: se avisa y se transcribe sin hablantes.
         std::fs::write(dir.path().join(models::SPEAKER_MODEL_FILE), "x").unwrap();

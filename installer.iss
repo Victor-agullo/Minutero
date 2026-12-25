@@ -47,6 +47,10 @@ Name: "{userprograms}\Transcriptor"; Filename: "{app}\transcriptor.exe"; Working
 [Run]
 Filename: "{app}\transcriptor.exe"; Description: "{cm:LaunchProgram,Transcriptor}"; Flags: nowait postinstall skipifsilent; Check: ProgramInstalled
 
+[UninstallRun]
+; Las huellas de voz son datos biometricos: no se conservan.
+Filename: "{app}\transcriptor.exe"; Parameters: "--forget-voices"; Flags: runhidden; RunOnceId: "ForgetVoices"
+
 [UninstallDelete]
 ; Se conservan los modelos descargados (models\)
 Type: files; Name: "{app}\*.exe"

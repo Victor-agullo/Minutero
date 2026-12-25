@@ -41,7 +41,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: target/test-models
-          key: test-models-v1
+          key: test-models-v2
       - name: Cobertura de líneas del 100 %
         env:
           MINUTERO_TEST_MODELS: ${{ github.workspace }}/target/test-models

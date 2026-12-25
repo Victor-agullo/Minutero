@@ -16,6 +16,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::asr::Word;
+use crate::overlap::{Overlap, second_speaker};
 use crate::data::{DiarizeConfig, DiarizeMode, WHISPER_SAMPLE_RATE};
 use crate::segmenter::speech_regions;
 
@@ -121,6 +122,19 @@ pub trait Embedder: Send {
     fn embed(&mut self, audio: &[f32]) -> Result<Vec<f32>>;
 }
 
+/// Carga un modelo ONNX para la CPU.
+pub fn load_onnx(path: &Path) -> Result<Session> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    crate::glibc_compat::link();
+    let err = |e: &dyn std::fmt::Debug| anyhow!("Error cargando {}: {e:?}", path.display());
+    Session::builder()
+        .map_err(|e| err(&e))?
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .map_err(|e| err(&e))?
+        .commit_from_file(path)
+        .map_err(|e| err(&e))
+}
+
 pub struct OnnxEmbedder {
     session: Session,
     fbank: Fbank,
@@ -130,15 +144,7 @@ pub struct OnnxEmbedder {
 
 impl OnnxEmbedder {
     pub fn load(path: &Path) -> Result<Self> {
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        crate::glibc_compat::link();
-        let err = |e: &dyn std::fmt::Debug| anyhow!("Error cargando {}: {e:?}", path.display());
-        let session = Session::builder()
-            .map_err(|e| err(&e))?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
-            .map_err(|e| err(&e))?
-            .commit_from_file(path)
-            .map_err(|e| err(&e))?;
+        let session = load_onnx(path)?;
         let mels_first = session.inputs().first()
             .and_then(|i| i.dtype().tensor_shape())
             .is_some_and(|s| s.get(1) == Some(&(N_MELS as i64)));
@@ -464,6 +470,41 @@ struct TrackedLine {
     start: f64,
     end: f64,
     speaker: usize,
+    also: Option<usize>,
+}
+
+/// Nuevo hablante de una línea ya escrita.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Correction {
+    pub line: u64,
+    pub speaker: usize,
+    /// Segunda persona que habla a la vez.
+    pub also: Option<usize>,
+}
+
+/// Voz media de un hablante de la sesión.
+#[derive(Clone, Debug)]
+pub struct SpeakerVoice {
+    pub speaker: usize,
+    pub embedding: Vec<f32>,
+    /// Ventanas de voz en las que se basa (una cada 0,75 s).
+    pub windows: usize,
+}
+
+/// Voz media de cada hablante.
+pub fn speaker_voices<'a>(windows: impl Iterator<Item = (&'a VoiceWindow, usize)>) -> Vec<SpeakerVoice> {
+    let mut out: Vec<SpeakerVoice> = Vec::new();
+    for (w, speaker) in windows {
+        match out.iter_mut().find(|v| v.speaker == speaker) {
+            Some(v) => {
+                v.embedding.iter_mut().zip(&w.embedding).for_each(|(a, b)| *a += b);
+                v.windows += 1;
+            }
+            None => out.push(SpeakerVoice { speaker, embedding: w.embedding.clone(), windows: 1 }),
+        }
+    }
+    out.iter_mut().for_each(|v| v.embedding = unit(std::mem::take(&mut v.embedding)));
+    out
 }
 
 /// Mantiene los hablantes de una sesión en vivo. Cada vez que llega audio se
@@ -474,11 +515,12 @@ pub struct SpeakerTracker {
     windows: Vec<(u64, VoiceWindow)>,
     labels: Vec<usize>,
     lines: Vec<TrackedLine>,
+    overlaps: HashMap<u64, Vec<Overlap>>,
 }
 
 impl SpeakerTracker {
     pub fn new(speakers: Speakers) -> Self {
-        Self { speakers, windows: Vec::new(), labels: Vec::new(), lines: Vec::new() }
+        Self { speakers, windows: Vec::new(), labels: Vec::new(), lines: Vec::new(), overlaps: HashMap::new() }
     }
 
     /// Incorpora las voces de una intervención y devuelve sus turnos.
@@ -499,28 +541,47 @@ impl SpeakerTracker {
             .collect()
     }
 
-    /// Registra una línea ya mostrada para poder corregirla después.
-    pub fn track_line(&mut self, id: u64, utterance: u64, piece: &Piece) {
-        if let Some(speaker) = piece.speaker {
-            self.lines.push(TrackedLine { id, utterance, start: piece.start, end: piece.end, speaker });
-        }
+    /// Registra los momentos de una intervención en que hablan dos personas a la vez.
+    pub fn add_overlaps(&mut self, utterance: u64, overlaps: Vec<Overlap>) {
+        self.overlaps.insert(utterance, overlaps);
+    }
+
+    /// Registra una línea ya mostrada para poder corregirla después. Devuelve la
+    /// segunda persona que habla en ella, si la hay.
+    pub fn track_line(&mut self, id: u64, utterance: u64, piece: &Piece) -> Option<usize> {
+        let speaker = piece.speaker?;
+        let also = self.also(utterance, &self.turns(utterance), piece.start, piece.end, speaker);
+        self.lines.push(TrackedLine { id, utterance, start: piece.start, end: piece.end, speaker, also });
+        also
+    }
+
+    fn also(&self, utterance: u64, turns: &[Turn], start: f64, end: f64, speaker: usize) -> Option<usize> {
+        second_speaker(self.overlaps.get(&utterance)?, turns, start, end, speaker)
+    }
+
+    /// Voz media de cada hablante hasta ahora.
+    pub fn voices(&self) -> Vec<SpeakerVoice> {
+        speaker_voices(self.windows.iter().map(|(_, w)| w).zip(self.labels.iter().copied()))
     }
 
     /// Líneas cuyo hablante ha cambiado desde la última consulta.
-    pub fn corrections(&mut self) -> Vec<(u64, usize)> {
+    pub fn corrections(&mut self) -> Vec<Correction> {
         let mut by_utterance: HashMap<u64, Vec<Turn>> = HashMap::new();
         for ((u, w), &speaker) in self.windows.iter().zip(&self.labels) {
             by_utterance.entry(*u).or_default().push(Turn { start: w.start, end: w.end, speaker });
         }
         let mut out = Vec::new();
-        for line in &mut self.lines {
+        let mut lines = std::mem::take(&mut self.lines);
+        for line in &mut lines {
             let turns = &by_utterance[&line.utterance];
             let speaker = dominant(turns, line.start, line.end).unwrap_or(line.speaker);
-            if speaker != line.speaker {
-                line.speaker = speaker;
-                out.push((line.id, speaker));
+            let also = self.also(line.utterance, turns, line.start, line.end, speaker);
+            if (speaker, also) != (line.speaker, line.also) {
+                (line.speaker, line.also) = (speaker, also);
+                out.push(Correction { line: line.id, speaker, also });
             }
         }
+        self.lines = lines;
         out
     }
 }
@@ -746,7 +807,7 @@ pub mod tests {
         assert!(t.corrections().is_empty());
         // Cuando vuelve a hablar, la línea anterior se corrige una sola vez.
         assert!(t.add(3, (0..5).map(|i| window(1, i)).collect()).iter().all(|t| t.speaker == 1));
-        assert_eq!(t.corrections(), [(10, 1)]);
+        assert_eq!(t.corrections(), [Correction { line: 10, speaker: 1, also: None }]);
         assert!(t.corrections().is_empty());
         assert!(t.add(4, vec![]).is_empty());
     }

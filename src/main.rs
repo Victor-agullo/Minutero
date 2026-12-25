@@ -2,7 +2,9 @@
 
 use anyhow::Result;
 use eframe::egui;
+use transcriptor::paths::Env;
 use transcriptor::ui::TranscriptorApp;
+use transcriptor::voiceprints;
 
 fn main() -> Result<()> {
     // Los instaladores ejecutan `--version` para comprobar que el binario
@@ -10,6 +12,17 @@ fn main() -> Result<()> {
     if std::env::args().any(|a| a == "--version") {
         println!("transcriptor {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
+    }
+
+    // Permiso con el que Linux pide la contraseña para leer las huellas de voz.
+    if std::env::args().any(|a| a == "--polkit-policy") {
+        print!("{}", voiceprints::POLKIT_POLICY);
+        return Ok(());
+    }
+
+    // El desinstalador no debe dejar datos biométricos en el equipo.
+    if std::env::args().any(|a| a == "--forget-voices") {
+        return voiceprints::system_book(&Env::current().data_dir()).forget_all();
     }
 
     // Silenciar mensajes de ALSA que no son errores reales (en Linux se captura
