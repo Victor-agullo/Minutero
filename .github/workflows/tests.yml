@@ -6,6 +6,11 @@ on:
   pull_request:
   workflow_call:
 
+env:
+  # La caché se comparte entre máquinas con procesadores distintos: sin esto, whisper.cpp se
+  # compila para uno concreto y en los demás falla con «instrucción ilegal» (SIGILL).
+  GGML_NATIVE: "OFF"
+
 jobs:
   unit:
     strategy:
@@ -26,6 +31,8 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install ffmpeg
       - uses: Swatinem/rust-cache@v2
+        with:
+          env-vars: GGML_NATIVE
       # Si falla, el motivo se muestra también en el resumen de la ejecución.
       - name: Tests
         shell: bash
@@ -49,6 +56,8 @@ jobs:
       - uses: taiki-e/install-action@cargo-llvm-cov
       - run: sudo apt-get update && sudo apt-get install -y libclang-dev libasound2-dev ffmpeg
       - uses: Swatinem/rust-cache@v2
+        with:
+          env-vars: GGML_NATIVE
       - uses: actions/cache@v4
         with:
           path: target/test-models
