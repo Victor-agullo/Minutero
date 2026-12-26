@@ -9,25 +9,35 @@ on:
 # ════════════════════════════════════════════════════════════════════════════
 #  MATRIX DE BUILDS
 #
-#  Linux:
-#    · linux-x86_64-cuda      — NVIDIA  (CUDA 12.x)
-#    · linux-x86_64-rocm      — AMD     (ROCm 6.x)
-#    · linux-x86_64-intel     — Intel   (oneAPI SYCL)
-#    · linux-x86_64-cpu       — fallback sin GPU
+#  Linux (glibc 2.35 o posterior):
+#    · linux-x86_64-cpu / linux-aarch64-cpu — funcionan en cualquier equipo
+#    · linux-x86_64-vulkan    — NVIDIA, AMD e Intel solo con su controlador
+#    · linux-x86_64-cuda      — NVIDIA  (requiere CUDA 12.x instalado)
+#    · linux-x86_64-rocm      — AMD     (requiere ROCm 6.x instalado)
+#    · linux-x86_64-intel     — Intel   (requiere oneAPI instalado)
 #
-#  Windows:
-#    · windows-x86_64-cuda    — NVIDIA  (CUDA 12.x, DLLs incluidas)
-#    · windows-x86_64-directml— AMD + Intel (DirectML, Windows 10/11)
-#    · windows-x86_64-cpu     — fallback sin GPU
+#  Windows (DLL necesarias incluidas):
+#    · windows-x86_64-cpu, -vulkan, -cuda
 #
 #  macOS:
-#    · macos-intel-cpu                — Intel (x86_64)
-#    · macos-apple-silicon-metal      — Apple Silicon M1/M2/M3/M4 (Metal + CoreML)
+#    · macos-apple-silicon-metal (Metal), macos-intel-cpu
+#
+#  Los instaladores prueban las variantes de más a menos rápida y se quedan
+#  con la primera que arranca en el equipo.
 # ════════════════════════════════════════════════════════════════════════════
 
+env:
+  # Sin esto, whisper.cpp se compila para la CPU de la máquina de GitHub y el
+  # programa se cierra («instrucción ilegal») en procesadores distintos.
+  GGML_NATIVE: "OFF"
+
 jobs:
+  tests:
+    uses: ./.github/workflows/tests.yml
+
   # ── Linux: todos los backends ────────────────────────────────────────────
   build-linux:
+    needs: tests
     strategy:
       fail-fast: false
       matrix:
@@ -35,20 +45,34 @@ jobs:
           - backend: cuda
             artifact: transcriptor-linux-x86_64-cuda
             features: cuda
+            optional: true
 
           - backend: rocm
             artifact: transcriptor-linux-x86_64-rocm
             features: rocm
+            optional: true
 
           - backend: intel
             artifact: transcriptor-linux-x86_64-intel
             features: intel
+            optional: true
+
+          - backend: vulkan
+            artifact: transcriptor-linux-x86_64-vulkan
+            features: vulkan
 
           - backend: cpu
             artifact: transcriptor-linux-x86_64-cpu
             features: ""
 
-    runs-on: ubuntu-22.04
+          - backend: cpu
+            artifact: transcriptor-linux-aarch64-cpu
+            features: ""
+            runner: ubuntu-22.04-arm
+
+    # Si falla una variante opcional, los instaladores usan la siguiente.
+    continue-on-error: ${{ matrix.optional || false }}
+    runs-on: ${{ matrix.runner || 'ubuntu-22.04' }}
     name: "Linux — ${{ matrix.artifact }}"
 
     steps:
@@ -56,17 +80,20 @@ jobs:
 
       - name: Instalar Rust
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-unknown-linux-gnu
 
       - name: Dependencias base
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            libclang-dev libasound2-dev \
-            libgtk-3-dev \
-            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libxkbcommon-dev libssl-dev ffmpeg cmake
+          sudo apt-get install -y build-essential cmake pkg-config libclang-dev
+
+      # ── Vulkan (compilador de shaders glslc; Ubuntu 22.04 no lo incluye) ──
+      - name: Vulkan SDK
+        if: matrix.backend == 'vulkan'
+        run: |
+          sudo curl -fsSL https://packages.lunarg.com/lunarg-signing-key-pub.asc -o /etc/apt/trusted.gpg.d/lunarg.asc
+          sudo curl -fsSL https://packages.lunarg.com/vulkan/lunarg-vulkan-jammy.list -o /etc/apt/sources.list.d/lunarg-vulkan-jammy.list
+          sudo apt-get update
+          sudo apt-get install -y vulkan-sdk
 
       # ── CUDA ────────────────────────────────────────────────────────────
       - name: CUDA Toolkit
@@ -76,18 +103,6 @@ jobs:
           cuda: '12.4.0'
 
       # ── ROCm ────────────────────────────────────────────────────────────
-      - name: "🔍 Debug — ROCm preinstalled packages"
-        if: matrix.backend == 'rocm'
-        run: |
-          echo "=== dpkg: all rocm/hip/hsa/comgr packages ==="
-          dpkg -l '*rocm*' '*hip*' '*hsa*' '*comgr*' '*rocprofiler*' '*rocminfo*' 2>/dev/null || true
-          echo "=== apt-mark: held packages ==="
-          apt-mark showhold 2>/dev/null || true
-          echo "=== /opt/rocm exists? ==="
-          ls /opt/rocm 2>/dev/null || echo "(not present)"
-          echo "=== Ubuntu release ==="
-          lsb_release -a 2>/dev/null || cat /etc/os-release
-
       - name: ROCm SDK
         if: matrix.backend == 'rocm'
         run: |
@@ -115,18 +130,6 @@ jobs:
           echo "HIP_PATH=/opt/rocm"    >> $GITHUB_ENV
 
       # ── Intel oneAPI SYCL ───────────────────────────────────────────────
-      - name: "🔍 Debug — Intel oneAPI environment"
-        if: matrix.backend == 'intel'
-        run: |
-          echo "=== GPU devices ==="
-          lspci 2>/dev/null | grep -iE "VGA|3D|Display|Video" || true
-          echo "=== oneAPI already installed? ==="
-          ls /opt/intel/oneapi 2>/dev/null || echo "(not present)"
-          echo "=== Ubuntu release ==="
-          lsb_release -a 2>/dev/null || cat /etc/os-release
-          echo "=== cmake version ==="
-          cmake --version 2>/dev/null || echo "cmake not found"
-
       - name: Intel oneAPI Base Toolkit
         if: matrix.backend == 'intel'
         run: |
@@ -173,30 +176,6 @@ jobs:
           echo "CMAKE_PREFIX_PATH=$MKL_LATEST:$DNNL_LATEST:$TBB_LATEST:$MKL_REAL:$DNNL_REAL:$TBB_REAL" >> $GITHUB_ENV
 
 
-      - name: "🔍 Debug — Intel oneAPI post-install layout"
-        if: matrix.backend == 'intel'
-        run: |
-          echo "=== MKLConfig.cmake locations ==="
-          find /opt/intel/oneapi -name "MKLConfig.cmake" 2>/dev/null || echo "(not found)"
-          echo "=== DNNLConfig.cmake locations ==="
-          find /opt/intel/oneapi -name "DNNLConfig.cmake" -o -name "dnnl-config.cmake" 2>/dev/null || echo "(not found)"
-          echo "=== MKL 'latest' symlink ==="
-          ls -la /opt/intel/oneapi/mkl/latest 2>/dev/null || echo "(latest symlink missing)"
-          echo "=== MKL versions installed ==="
-          ls /opt/intel/oneapi/mkl/ 2>/dev/null || echo "(mkl not installed)"
-          echo "=== Compiler versions installed ==="
-          ls /opt/intel/oneapi/compiler/ 2>/dev/null || echo "(compiler not installed)"
-          echo "=== CMAKE_ARGS value ==="
-          echo "${CMAKE_ARGS:-<not set>}"
-          echo "=== MKLROOT value ==="
-          echo "${MKLROOT:-<not set>}"
-          echo "=== icpx in PATH? ==="
-          which icpx 2>/dev/null || echo "(not in PATH)"
-          echo "=== sycl.hpp present? ==="
-          find /opt/intel/oneapi -name "sycl.hpp" 2>/dev/null | head -3 || echo "(not found)"
-          echo "=== cmake --version ==="
-          cmake --version
-
       - name: Caché Cargo
         uses: actions/cache@v4
         with:
@@ -204,38 +183,26 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: linux-${{ matrix.backend }}-${{ hashFiles('**/Cargo.lock') }}
-
-      - name: "🔍 Debug — whisper-rs-sys build.rs & cargo env"
-        run: |
-          echo "=== whisper-rs-sys build.rs ==="
-          find ~/.cargo/registry/src -path "*/whisper-rs-sys-*/build.rs" 2>/dev/null \
-            | head -1 | xargs cat 2>/dev/null || echo "(run cargo fetch first or not cached yet)"
-          echo "=== Cargo.toml features active ==="
-          cargo metadata --no-deps --format-version 1 2>/dev/null \
-            | python3 -c "import json,sys; m=json.load(sys.stdin); [print(p['name'], p.get('features',{})) for p in m['packages'] if 'whisper' in p['name']]" || true
-          echo "=== LIBCLANG_PATH content ==="
-          ls /usr/lib/llvm-14/lib 2>/dev/null | grep clang | head -5 || echo "(llvm-14 not found)"
-          echo "=== Available llvm versions ==="
-          ls /usr/lib/ | grep llvm || true
-        env:
-          LIBCLANG_PATH: /usr/lib/llvm-14/lib
+          key: ${{ matrix.artifact }}-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Compilar
-        run: |
-          FEATURES="${{ matrix.features }}"
-          if [ -n "$FEATURES" ]; then
-            cargo build --release --target x86_64-unknown-linux-gnu --features "$FEATURES"
-          else
-            cargo build --release --target x86_64-unknown-linux-gnu
-          fi
+        run: cargo build --release --locked --features "${{ matrix.features }}"
         env:
-          LIBCLANG_PATH: /usr/lib/llvm-14/lib
+          RUSTFLAGS: "-C link-arg=-Wl,-rpath,$ORIGIN"
 
       - name: Empaquetar
         run: |
-          cp target/x86_64-unknown-linux-gnu/release/transcriptor .
-          tar -czf ${{ matrix.artifact }}.tar.gz transcriptor
+          mkdir dist
+          cp target/release/transcriptor dist/
+          # La variante Intel enlaza whisper.cpp como biblioteca dinámica.
+          if [ "${{ matrix.backend }}" = intel ]; then
+            find target/release/build -name 'lib*.so*' -path '*whisper-rs-sys*' -exec cp -n {} dist/ \;
+          fi
+          tar -czf ${{ matrix.artifact }}.tar.gz -C dist .
+
+      - name: Comprobar que arranca
+        if: matrix.backend == 'cpu'
+        run: dist/transcriptor --version
 
       - uses: actions/upload-artifact@v4
         with:
@@ -245,6 +212,7 @@ jobs:
 
   # ── Windows: todos los backends ──────────────────────────────────────────
   build-windows:
+    needs: tests
     strategy:
       fail-fast: false
       matrix:
@@ -252,15 +220,18 @@ jobs:
           - backend: cuda
             artifact: transcriptor-windows-x86_64-cuda
             features: cuda
+            optional: true
 
-          - backend: directml
-            artifact: transcriptor-windows-x86_64-directml
-            features: ""
+          - backend: vulkan
+            artifact: transcriptor-windows-x86_64-vulkan
+            features: vulkan
 
           - backend: cpu
             artifact: transcriptor-windows-x86_64-cpu
             features: ""
 
+    # Si falla una variante opcional, los instaladores usan la siguiente.
+    continue-on-error: ${{ matrix.optional || false }}
     runs-on: windows-latest
     name: "Windows — ${{ matrix.artifact }}"
 
@@ -281,13 +252,14 @@ jobs:
         with:
           cuda: '12.4.0'
 
-      # DirectML está incluido en el Windows SDK — solo activar el flag cmake.
-      # whisper-rs-sys respeta la variable CMAKE_ARGS y la pasa a la build de whisper.cpp.
-      - name: Configurar DirectML
-        if: matrix.backend == 'directml'
+      - name: Vulkan SDK
+        if: matrix.backend == 'vulkan'
         shell: pwsh
         run: |
-          echo "CMAKE_ARGS=-DGGML_DIRECTML=ON" >> $env:GITHUB_ENV
+          choco install vulkan-sdk -y --no-progress
+          $sdk = Get-ChildItem C:\VulkanSDK | Sort-Object Name -Descending | Select-Object -First 1
+          "VULKAN_SDK=$($sdk.FullName)" >> $env:GITHUB_ENV
+          "$($sdk.FullName)\Bin" >> $env:GITHUB_PATH
 
       - name: Caché Cargo
         uses: actions/cache@v4
@@ -299,62 +271,34 @@ jobs:
           key: windows-${{ matrix.backend }}-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Compilar
-        shell: pwsh
-        run: |
-          $features = "${{ matrix.features }}"
-          if ($features) {
-            cargo build --release --target x86_64-pc-windows-msvc --features $features
-          } else {
-            cargo build --release --target x86_64-pc-windows-msvc
-          }
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc --features "${{ matrix.features }}"
         env:
           LIBCLANG_PATH: 'C:\Program Files\LLVM\bin'
 
-      # Empaquetar — CUDA: incluir DLLs runtime para que funcione sin CUDA instalado
-      - name: Empaquetar (CUDA)
-        if: matrix.backend == 'cuda'
+      # Un Windows recién instalado no tiene el runtime de Visual C++ ni CUDA:
+      # las DLL viajan junto al programa.
+      - name: Empaquetar
         shell: pwsh
         run: |
-          $srcDir  = "target\x86_64-pc-windows-msvc\release"
-          $cudaBin = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4\bin"
-          $dlls = @(
-            "cublas64_12.dll", "cublasLt64_12.dll",
-            "cudart64_120.dll", "cufft64_11.dll", "curand64_10.dll"
-          )
-          foreach ($dll in $dlls) {
-            $src = "$cudaBin\$dll"
-            if (Test-Path $src) { Copy-Item $src $srcDir; Write-Host "DLL incluida: $dll" }
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\transcriptor.exe dist
+          $vs  = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory | Select-Object -Last 1
+          Copy-Item "$($crt.FullName)\*.dll" dist
+          if ("${{ matrix.backend }}" -eq "cuda") {
+            foreach ($dll in "cublas64_12.dll", "cublasLt64_12.dll", "cudart64_12*.dll") {
+              Copy-Item "$env:CUDA_PATH\bin\$dll" dist
+            }
           }
-          $files = @("$srcDir\transcriptor.exe") + (Get-ChildItem "$srcDir\*.dll" | % { $_.FullName })
-          Compress-Archive -Path $files -DestinationPath "${{ matrix.artifact }}.zip"
+          Get-ChildItem dist
+          Compress-Archive -Path dist\* -DestinationPath "${{ matrix.artifact }}.zip"
 
-      # DirectML.dll viene en Windows 10/11, pero la incluimos por portabilidad
-      - name: Empaquetar (DirectML)
-        if: matrix.backend == 'directml'
-        shell: pwsh
-        run: |
-          $srcDir = "target\x86_64-pc-windows-msvc\release"
-          # Buscar DirectML.dll en el Windows SDK
-          $dmlDll = Get-ChildItem "C:\Windows\System32\DirectML.dll" -ErrorAction SilentlyContinue
-          if (-not $dmlDll) {
-            $dmlDll = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\DirectML.dll" `
-              -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
-          }
-          if ($dmlDll) {
-            Copy-Item $dmlDll.FullName $srcDir
-            Write-Host "DirectML.dll incluida desde: $($dmlDll.FullName)"
-          } else {
-            Write-Warning "DirectML.dll no encontrada en SDK. Windows 10/11 la tiene nativa."
-          }
-          $files = @("$srcDir\transcriptor.exe") + (Get-ChildItem "$srcDir\*.dll" | % { $_.FullName })
-          Compress-Archive -Path $files -DestinationPath "${{ matrix.artifact }}.zip"
-
-      - name: Empaquetar (CPU)
+      - name: Comprobar que arranca
         if: matrix.backend == 'cpu'
         shell: pwsh
         run: |
-          $srcDir = "target\x86_64-pc-windows-msvc\release"
-          Compress-Archive -Path "$srcDir\transcriptor.exe" -DestinationPath "${{ matrix.artifact }}.zip"
+          $p = Start-Process dist\transcriptor.exe --version -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "El programa no arranca ($($p.ExitCode))" }
 
       - uses: actions/upload-artifact@v4
         with:
@@ -364,6 +308,7 @@ jobs:
 
   # ── macOS ────────────────────────────────────────────────────────────────
   build-macos:
+    needs: tests
     strategy:
       fail-fast: false
       matrix:
@@ -371,12 +316,15 @@ jobs:
           - target: x86_64-apple-darwin
             artifact: transcriptor-macos-intel-cpu
             features: ""
+            optional: true
 
-          # Metal (GPU) + CoreML (Neural Engine) para Apple Silicon
+          # Metal (GPU) para Apple Silicon
           - target: aarch64-apple-darwin
             artifact: transcriptor-macos-apple-silicon-metal
             features: metal
 
+    # Si falla una variante opcional, los instaladores usan la siguiente.
+    continue-on-error: ${{ matrix.optional || false }}
     runs-on: macos-latest
     name: "macOS — ${{ matrix.artifact }}"
 
@@ -389,7 +337,18 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Dependencias macOS
-        run: brew install ffmpeg llvm
+        run: brew list cmake >/dev/null 2>&1 || brew install cmake
+
+      # Ya no hay ONNX Runtime precompilado para Mac Intel en la descarga
+      # automática: se usa la última versión oficial que lo incluye.
+      - name: ONNX Runtime para Mac Intel
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: |
+          curl -fsSL https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/onnxruntime-osx-x86_64-1.23.2.tgz | tar xz
+          echo "ORT_LIB_LOCATION=$PWD/onnxruntime-osx-x86_64-1.23.2/lib" >> $GITHUB_ENV
+          echo "ORT_PREFER_DYNAMIC_LINK=1" >> $GITHUB_ENV
+          echo "CMAKE_OSX_ARCHITECTURES=x86_64" >> $GITHUB_ENV
+          echo "RUSTFLAGS=-C link-arg=-Wl,-rpath,@executable_path" >> $GITHUB_ENV
 
       - name: Caché Cargo
         uses: actions/cache@v4
@@ -401,20 +360,19 @@ jobs:
           key: ${{ matrix.target }}-${{ matrix.features }}-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Compilar
-        run: |
-          FEATURES="${{ matrix.features }}"
-          if [ -n "$FEATURES" ]; then
-            cargo build --release --target ${{ matrix.target }} --features "$FEATURES"
-          else
-            cargo build --release --target ${{ matrix.target }}
-          fi
+        run: cargo build --release --locked --target ${{ matrix.target }} --features "${{ matrix.features }}"
         env:
-          LIBCLANG_PATH: /opt/homebrew/opt/llvm/lib
+          MACOSX_DEPLOYMENT_TARGET: "13.4"
 
       - name: Empaquetar
         run: |
-          cp target/${{ matrix.target }}/release/transcriptor .
-          tar -czf ${{ matrix.artifact }}.tar.gz transcriptor
+          mkdir dist
+          cp target/${{ matrix.target }}/release/transcriptor dist/
+          if [ -n "${ORT_LIB_LOCATION:-}" ]; then cp "$ORT_LIB_LOCATION"/libonnxruntime.*.dylib dist/; fi
+          tar -czf ${{ matrix.artifact }}.tar.gz -C dist .
+
+      - name: Comprobar que arranca
+        run: dist/transcriptor --version
 
       - uses: actions/upload-artifact@v4
         with:
@@ -492,10 +450,12 @@ jobs:
 
       - name: Preparar instaladores de script
         run: |
-          cp install.ps1 artifacts/
-          cp install.sh  artifacts/
-          chmod +x artifacts/install.sh
-          chmod +x artifacts/Install.bat 2>/dev/null || true
+          cp install.ps1 Install.bat install.sh artifacts/
+          # Sin estos archivos los instaladores no funcionarían.
+          cd artifacts && ls -lh Install-Transcriptor.exe \
+            transcriptor-windows-x86_64-{cpu,vulkan}.zip \
+            transcriptor-linux-{x86_64-cpu,x86_64-vulkan,aarch64-cpu}.tar.gz \
+            transcriptor-macos-apple-silicon-metal.tar.gz
 
       - name: Release unificado
         uses: softprops/action-gh-release@v2
@@ -505,54 +465,26 @@ jobs:
           body: |
             ## Transcriptor ${{ steps.tag.outputs.name }}
 
-            ### 🪟 Windows
-            **Recomendado:** descarga `Install-Transcriptor.exe` y ejecútalo.
-            El asistente detectará tu GPU y descargará la versión correcta.
+            **🪟 Windows:** descarga `Install-Transcriptor.exe` y ejecútalo. Si Windows lo bloquea:
+            *Más información → Ejecutar de todos modos* (no tiene firma de código).
 
-            Si prefieres instalar manualmente:
-            - `Install.bat` — instalador en consola (alternativa al .exe)
-            - Zips individuales con el ejecutable y DLLs necesarias
-
-            | Archivo | GPU | Notas |
-            |---|---|---|
-            | `Install-Transcriptor.exe` | Cualquiera | **Recomendado — asistente gráfico** |
-            | `transcriptor-windows-x86_64-cuda.zip` | NVIDIA | CUDA Runtime 12.x requerido |
-            | `transcriptor-windows-x86_64-directml.zip` | AMD / Intel | Windows 10/11 |
-            | `transcriptor-windows-x86_64-cpu.zip` | Ninguna | Sin GPU |
-
-            ### 🐧 Linux
+            **🐧 Linux / 🍎 macOS:**
             ```bash
             curl -fsSL https://github.com/${{ github.repository }}/releases/latest/download/install.sh | bash
             ```
 
-            | Archivo | GPU | Requisitos |
-            |---|---|---|
-            | `transcriptor-linux-x86_64-cuda.tar.gz` | NVIDIA | CUDA Runtime 12.x |
-            | `transcriptor-linux-x86_64-rocm.tar.gz` | AMD | ROCm 6.x |
-            | `transcriptor-linux-x86_64-intel.tar.gz` | Intel | Intel oneAPI |
-            | `transcriptor-linux-x86_64-cpu.tar.gz` | Ninguna | Solo ffmpeg |
-
-            ### 🍎 macOS
-            ```bash
-            curl -fsSL https://github.com/${{ github.repository }}/releases/latest/download/install.sh | bash
-            ```
-
-            | Archivo | Chip | Backend |
-            |---|---|---|
-            | `transcriptor-macos-intel-cpu.tar.gz` | Intel x86_64 | CPU |
-            | `transcriptor-macos-apple-silicon-metal.tar.gz` | M1/M2/M3/M4 | Metal + CoreML |
-
-            ### Dependencias
-            - **ffmpeg**: el instalador de Windows lo instala automáticamente (si eliges). En Linux/macOS: `sudo apt install ffmpeg` / `brew install ffmpeg`
-            - **Captura de sistema en macOS**: [BlackHole](https://github.com/ExistentialAudio/BlackHole)
+            Los instaladores eligen la variante que funciona en tu equipo e instalan lo que falte.
+            No hace falta descargar ningún otro archivo.
           files: |
             artifacts/Install-Transcriptor.exe
             artifacts/Install.bat
             artifacts/install.sh
             artifacts/install.ps1
             artifacts/transcriptor-windows-x86_64-cuda.zip
-            artifacts/transcriptor-windows-x86_64-directml.zip
+            artifacts/transcriptor-windows-x86_64-vulkan.zip
             artifacts/transcriptor-windows-x86_64-cpu.zip
+            artifacts/transcriptor-linux-x86_64-vulkan.tar.gz
+            artifacts/transcriptor-linux-aarch64-cpu.tar.gz
             artifacts/transcriptor-linux-x86_64-cuda.tar.gz
             artifacts/transcriptor-linux-x86_64-rocm.tar.gz
             artifacts/transcriptor-linux-x86_64-intel.tar.gz

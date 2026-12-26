@@ -1,0 +1,71 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+jobs:
+  unit:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Dependencias (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libclang-dev libasound2-dev ffmpeg
+      - name: Dependencias (Windows)
+        if: runner.os == 'Windows'
+        run: choco install llvm ffmpeg -y --no-progress
+      - name: Dependencias (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+      - uses: Swatinem/rust-cache@v2
+      # Si falla, el motivo se muestra también en el resumen de la ejecución.
+      - name: Tests
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --lib --test program --locked --no-fail-fast 2>&1 | tee tests.log && exit 0
+          detail=$(grep -aE '^error|LNK[0-9]+|panicked at|FAILED|exit code|test result' -A6 tests.log | cut -c1-400 | tail -c 20000)
+          detail=${detail//'%'/'%25'}; detail=${detail//$'\r'/}
+          echo "::error title=Tests en $RUNNER_OS::${detail//$'\n'/'%0A'}"
+          exit 1
+
+  coverage:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      # Versión fija: cada Rust cuenta las líneas de otra manera y el 100 % dejaría de cumplirse
+      # sin haber tocado el código.
+      - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          components: llvm-tools
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - run: sudo apt-get update && sudo apt-get install -y libclang-dev libasound2-dev ffmpeg
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        with:
+          path: target/test-models
+          key: test-models-v2
+      - name: Cobertura de líneas del 100 %
+        env:
+          MINUTERO_TEST_MODELS: ${{ github.workspace }}/target/test-models
+        run: cargo llvm-cov --locked --fail-uncovered-lines 0 --show-missing-lines -- --include-ignored
+
+  installers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck install.sh
+      - name: Sintaxis de install.ps1
+        shell: pwsh
+        run: |
+          $errors = $null
+          [void][Management.Automation.Language.Parser]::ParseFile("$PWD/install.ps1", [ref]$null, [ref]$errors)
+          if ($errors) { $errors; exit 1 }

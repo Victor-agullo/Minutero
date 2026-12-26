@@ -1,416 +1,375 @@
 #!/usr/bin/env bash
 # ============================================================
-#  Transcriptor — Instalador para Linux y macOS
-#  Detecta GPU: NVIDIA (CUDA), AMD (ROCm), Intel (SYCL),
-#  Apple Silicon (Metal) o CPU fallback.
+#  Transcriptor - Instalador para Linux y macOS
+#
+#  Pensado para un equipo recien instalado: pone las bibliotecas
+#  del sistema, ffmpeg y la variante del programa que funcione
+#  en el hardware. Si no hay binario para el equipo, lo compila.
+#
+#    curl -fsSL https://github.com/Victor-agullo/Minutero/releases/latest/download/install.sh | bash
+#
+#  Opciones (con la tuberia: ... | bash -s -- --yes):
+#    --yes            no preguntar nada
+#    --variant NOMBRE cpu | vulkan | cuda | rocm | intel | metal
+#    --from-source    compilar en lugar de descargar
+#    --uninstall      desinstalar (conserva modelos y minutas)
 # ============================================================
 
 set -euo pipefail
 
 REPO="Victor-agullo/Minutero"
-APP_NAME="transcriptor"
-DEFAULT_INSTALL_DIR="$HOME/.local/bin"
+BASE_URL="${TRANSCRIPTOR_BASE_URL:-https://github.com/$REPO/releases/latest/download}"
+APP="transcriptor"
 
-CYAN='\033[0;36m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
-RED='\033[0;31m'; GRAY='\033[0;90m'; MAGENTA='\033[0;35m'; NC='\033[0m'
-
-step() { echo -e "\n${CYAN}[*] $*${NC}"; }
-ok()   { echo -e "    ${GREEN}[OK]${NC} $*"; }
-warn() { echo -e "    ${YELLOW}[!] ${NC} $*"; }
-fail() { echo -e "    ${RED}[X] ${NC} $*"; exit 1; }
-info() { echo -e "         ${GRAY}$*${NC}"; }
-
-clear
-echo -e "${MAGENTA}"
-cat << 'EOF'
-  ████████╗██████╗  █████╗ ███╗   ██╗███████╗ ██████╗██████╗ ██╗██████╗ ████████╗ ██████╗ ██████╗
-     ██║   ██╔══██╗██╔══██╗████╗  ██║██╔════╝██╔════╝██╔══██╗██║██╔══██╗╚══██╔══╝██╔═══██╗██╔══██╗
-     ██║   ██████╔╝███████║██╔██╗ ██║███████╗██║     ██████╔╝██║██████╔╝   ██║   ██║   ██║██████╔╝
-     ██║   ██╔══██╗██╔══██║██║╚██╗██║╚════██║██║     ██╔══██╗██║██╔═══╝    ██║   ██║   ██║██╔══██╗
-     ██║   ██║  ██║██║  ██║██║ ╚████║███████║╚██████╗██║  ██║██║██║        ██║   ╚██████╔╝██║  ██║
-     ╚═╝   ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝  ╚═══╝╚══════╝ ╚═════╝╚═╝  ╚═╝╚═╝╚═╝        ╚═╝    ╚═════╝ ╚═╝  ╚═╝
-  Instalador para Linux / macOS
-EOF
-echo -e "${NC}"
-
-
-# ════════════════════════════════════════════════════════════════
-#  1. DETECTAR OS Y ARQUITECTURA
-# ════════════════════════════════════════════════════════════════
-step "Detectando sistema..."
-
-OS="$(uname -s)"
-ARCH="$(uname -m)"
-info "OS: $OS  |  Arch: $ARCH"
-
-case "$OS" in
-    Linux)  PLATFORM="linux"  ;;
-    Darwin) PLATFORM="macos"  ;;
-    *)      fail "Sistema '$OS' no soportado." ;;
-esac
-
-
-# ════════════════════════════════════════════════════════════════
-#  2. DETECTAR GPU
-# ════════════════════════════════════════════════════════════════
-step "Analizando hardware gráfico..."
-
-HAS_NVIDIA=false; HAS_AMD=false; HAS_INTEL=false; IS_APPLE_SILICON=false
-CUDA_OK=false;    ROCM_OK=false; INTEL_SYCL_OK=false
-VARIANT="cpu"
-VARIANT_LABEL="CPU (sin aceleración GPU)"
-
-if [[ "$PLATFORM" == "linux" ]]; then
-
-    # ── lspci ────────────────────────────────────────────────
-    if command -v lspci &>/dev/null; then
-        while IFS= read -r line; do
-            lower="${line,,}"
-            if   [[ "$lower" =~ nvidia|geforce|quadro|rtx|gtx|tesla ]]; then HAS_NVIDIA=true; info "GPU NVIDIA: $line"
-            elif [[ "$lower" =~ amd|radeon|"rx "[0-9]|vega|navi|rdna|polaris ]]; then HAS_AMD=true; info "GPU AMD: $line"
-            elif [[ "$lower" =~ intel|"iris xe"|arc|"uhd graphics" ]]; then HAS_INTEL=true; info "GPU Intel: $line"
-            fi
-        done < <(lspci 2>/dev/null | grep -iE "VGA|3D|Display")
-    fi
-
-    # ── /dev/kfd (AMD ROCm device node) ──────────────────────
-    [[ -e /dev/kfd ]] && HAS_AMD=true
-
-    # ── /dev/dri/render* con nombre del driver ────────────────
-    if ls /sys/class/drm/*/device/driver/module/drivers/ 2>/dev/null | grep -qi "amdgpu"; then
-        HAS_AMD=true
-    fi
-    if ls /sys/class/drm/*/device/driver/module/drivers/ 2>/dev/null | grep -qi "i915\|xe"; then
-        HAS_INTEL=true
-    fi
-
-    # ── Comprobar CUDA Runtime en sistema ────────────────────
-    if [[ "$HAS_NVIDIA" == true ]]; then
-        if ldconfig -p 2>/dev/null | grep -q "libcublas.so.12\|libcudart.so.12"; then
-            CUDA_OK=true
-        elif command -v nvidia-smi &>/dev/null && nvidia-smi &>/dev/null; then
-            # Driver presente pero runtime podría estar en ruta no estándar
-            for p in /usr/local/cuda/lib64 /usr/lib/x86_64-linux-gnu /usr/lib64; do
-                if [[ -f "$p/libcudart.so.12" ]]; then CUDA_OK=true; break; fi
-            done
-        fi
-    fi
-
-    # ── Comprobar ROCm ────────────────────────────────────────
-    if [[ "$HAS_AMD" == true ]]; then
-        if ldconfig -p 2>/dev/null | grep -q "libhipblas\|librocblas"; then
-            ROCM_OK=true
-        elif [[ -d /opt/rocm/lib ]] && ls /opt/rocm/lib/libhipblas* &>/dev/null 2>&1; then
-            ROCM_OK=true
-        fi
-    fi
-
-    # ── Comprobar Intel oneAPI ────────────────────────────────
-    if [[ "$HAS_INTEL" == true ]]; then
-        if ldconfig -p 2>/dev/null | grep -q "libOpenCL\|libsycl"; then
-            INTEL_SYCL_OK=true
-        elif [[ -d /opt/intel/oneapi ]]; then
-            INTEL_SYCL_OK=true
-        fi
-    fi
-
-elif [[ "$PLATFORM" == "macos" ]]; then
-
-    GPU_INFO=$(system_profiler SPDisplaysDataType 2>/dev/null || true)
-
-    if [[ "$ARCH" == "arm64" ]]; then
-        IS_APPLE_SILICON=true
-        info "Apple Silicon detectado (Metal + CoreML disponibles)"
-    fi
-
-    if echo "$GPU_INFO" | grep -iq "AMD\|Radeon"; then
-        HAS_AMD=true
-        info "GPU AMD: $(echo "$GPU_INFO" | grep -i "Chipset Model" | head -1 | awk -F': ' '{print $2}')"
-    fi
-    if echo "$GPU_INFO" | grep -iq "Intel"; then
-        HAS_INTEL=true
-    fi
-
-fi
-
-
-# ════════════════════════════════════════════════════════════════
-#  3. ELEGIR VARIANTE
-# ════════════════════════════════════════════════════════════════
-step "Seleccionando variante..."
-
-# ── macOS Apple Silicon → Metal + CoreML ─────────────────────
-if [[ "$IS_APPLE_SILICON" == true ]]; then
-    ok "Apple Silicon → Metal GPU + CoreML (Neural Engine)"
-    VARIANT="macos-apple-silicon-metal"
-    VARIANT_LABEL="Metal + CoreML (Apple Silicon)"
-
-# ── Linux NVIDIA ──────────────────────────────────────────────
-elif [[ "$HAS_NVIDIA" == true && "$PLATFORM" == "linux" ]]; then
-    if [[ "$CUDA_OK" == true ]]; then
-        ok "NVIDIA + CUDA 12.x disponible → variante CUDA"
-        VARIANT="cuda"
-        VARIANT_LABEL="CUDA (GPU NVIDIA)"
-    else
-        warn "GPU NVIDIA detectada pero CUDA Runtime 12.x NO está instalado."
-        info "  Instalar CUDA: https://developer.nvidia.com/cuda-downloads"
-        info ""
-        info "  [1] Variante CUDA    — máximo rendimiento, requiere CUDA 12.x después"
-        info "  [2] Variante CPU     — funciona ya mismo"
-        echo ""
-        read -rp "    Elige [1/2] (Enter = 1): " ans
-        if [[ "${ans:-1}" != "2" ]]; then
-            VARIANT="cuda"
-            VARIANT_LABEL="CUDA (GPU NVIDIA)"
-            warn "Instala CUDA Runtime 12.x antes de ejecutar: https://developer.nvidia.com/cuda-downloads"
-        else
-            VARIANT_LABEL="CPU"
-        fi
-    fi
-
-# ── Linux AMD ─────────────────────────────────────────────────
-elif [[ "$HAS_AMD" == true && "$PLATFORM" == "linux" ]]; then
-    if [[ "$ROCM_OK" == true ]]; then
-        ok "AMD + ROCm disponible → variante ROCm"
-        VARIANT="rocm"
-        VARIANT_LABEL="ROCm (GPU AMD)"
-    else
-        warn "GPU AMD detectada pero ROCm NO está instalado."
-        info ""
-        info "  Para instalar ROCm en Ubuntu/Debian:"
-        info "    wget -qO - https://repo.radeon.com/rocm/rocm.gpg.key | sudo gpg --dearmor -o /etc/apt/keyrings/rocm.gpg"
-        info "    echo 'deb [signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/rocm/apt/6.1 jammy main' | sudo tee /etc/apt/sources.list.d/rocm.list"
-        info "    sudo apt-get update && sudo apt-get install -y rocm-dev"
-        info ""
-        info "  [1] Variante ROCm    — aceleración GPU AMD, requiere instalar ROCm después"
-        info "  [2] Variante CPU     — funciona ya mismo"
-        echo ""
-        read -rp "    Elige [1/2] (Enter = 2): " ans
-        if [[ "${ans:-2}" == "1" ]]; then
-            VARIANT="rocm"
-            VARIANT_LABEL="ROCm (GPU AMD)"
-            warn "Instala ROCm antes de ejecutar el programa."
-        else
-            VARIANT_LABEL="CPU"
-        fi
-    fi
-
-# ── Linux Intel ───────────────────────────────────────────────
-elif [[ "$HAS_INTEL" == true && "$PLATFORM" == "linux" ]]; then
-    if [[ "$INTEL_SYCL_OK" == true ]]; then
-        ok "Intel GPU + oneAPI SYCL disponible → variante Intel"
-        VARIANT="intel"
-        VARIANT_LABEL="Intel SYCL (GPU Intel Arc/Xe)"
-    else
-        warn "GPU Intel detectada pero Intel oneAPI Base Toolkit NO está instalado."
-        info ""
-        info "  Para instalar oneAPI en Ubuntu/Debian:"
-        info "    wget -qO - https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \\"
-        info "      | sudo gpg --dearmor -o /usr/share/keyrings/oneapi-archive-keyring.gpg"
-        info "    echo 'deb [signed-by=...] https://apt.repos.intel.com/oneapi all main' | sudo tee /etc/apt/sources.list.d/oneAPI.list"
-        info "    sudo apt-get update && sudo apt-get install intel-oneapi-compiler-dpcpp-cpp intel-oneapi-mkl-devel"
-        info ""
-        info "  [1] Variante Intel SYCL — aceleración GPU Intel, requiere oneAPI después"
-        info "  [2] Variante CPU        — funciona ya mismo"
-        echo ""
-        read -rp "    Elige [1/2] (Enter = 2): " ans
-        if [[ "${ans:-2}" == "1" ]]; then
-            VARIANT="intel"
-            VARIANT_LABEL="Intel SYCL (GPU Intel)"
-            warn "Instala Intel oneAPI Base Toolkit antes de ejecutar el programa."
-        else
-            VARIANT_LABEL="CPU"
-        fi
-    fi
-
-# ── macOS Intel / sin GPU dedicada ───────────────────────────
+if [[ -t 1 ]]; then
+    CYAN=$'\033[0;36m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'; RED=$'\033[0;31m'; NC=$'\033[0m'
 else
-    ok "Sin GPU con aceleración disponible → variante CPU"
-    VARIANT_LABEL="CPU"
+    CYAN=""; GREEN=""; YELLOW=""; RED=""; NC=""
 fi
+step() { printf '\n%s[*] %s%s\n' "$CYAN" "$*" "$NC"; }
+ok()   { printf '    %s[OK]%s %s\n' "$GREEN" "$NC" "$*"; }
+warn() { printf '    %s[!]%s  %s\n' "$YELLOW" "$NC" "$*" >&2; }
+fail() { printf '    %s[X]%s  %s\n' "$RED" "$NC" "$*" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
 
-# Determinar sufijo del artifact
-if [[ "$PLATFORM" == "linux" ]]; then
-    case "$ARCH" in
-        x86_64)  ARTIFACT_SUFFIX="linux-x86_64-$VARIANT" ;;
-        aarch64) ARTIFACT_SUFFIX="linux-aarch64-$VARIANT" ;;
-        *)        fail "Arquitectura '$ARCH' no soportada en Linux." ;;
-    esac
-elif [[ "$PLATFORM" == "macos" ]]; then
-    case "$ARCH" in
-        x86_64)        ARTIFACT_SUFFIX="macos-intel-cpu" ;;
-        arm64|aarch64) ARTIFACT_SUFFIX="macos-apple-silicon-metal" ;;
-    esac
-fi
+ASSUME_YES=false; VARIANT=""; FROM_SOURCE=false; UNINSTALL=false
 
-info "Artifact: transcriptor-$ARTIFACT_SUFFIX"
-
-
-# ════════════════════════════════════════════════════════════════
-#  4. DIRECTORIO DE INSTALACIÓN
-# ════════════════════════════════════════════════════════════════
-step "Directorio de instalación..."
-
-echo ""
-echo -e "    Por defecto: ${GREEN}$DEFAULT_INSTALL_DIR${NC}"
-read -rp "    Pulsa Enter para aceptar o escribe otra ruta: " INSTALL_INPUT
-INSTALL_DIR="${INSTALL_INPUT:-$DEFAULT_INSTALL_DIR}"
-mkdir -p "$INSTALL_DIR"
-ok "Directorio: $INSTALL_DIR"
-
-
-# ════════════════════════════════════════════════════════════════
-#  5. DESCARGAR
-# ════════════════════════════════════════════════════════════════
-step "Buscando última versión en GitHub..."
-
-if ! command -v curl &>/dev/null && ! command -v wget &>/dev/null; then
-    fail "Necesitas 'curl' o 'wget'."
-fi
-
-API_URL="https://api.github.com/repos/$REPO/releases"
-if command -v curl &>/dev/null; then
-    RELEASES_JSON=$(curl -fsSL --max-time 15 -H "User-Agent: transcriptor-installer/1.0" "$API_URL")
-else
-    RELEASES_JSON=$(wget -qO- --timeout=15 --header="User-Agent: transcriptor-installer/1.0" "$API_URL")
-fi
-
-# Buscar URL del artifact correcto
-DOWNLOAD_URL=$(echo "$RELEASES_JSON" \
-    | grep -o '"browser_download_url": *"[^"]*'"$ARTIFACT_SUFFIX"'[^"]*\.tar\.gz"' \
-    | head -1 \
-    | sed 's/.*"\(https[^"]*\)"/\1/')
-
-if [[ -z "$DOWNLOAD_URL" ]]; then
-    warn "No encontrado '$ARTIFACT_SUFFIX'. Buscando cualquier tarball para $PLATFORM..."
-    DOWNLOAD_URL=$(echo "$RELEASES_JSON" \
-        | grep -o '"browser_download_url": *"[^"]*'"$PLATFORM"'[^"]*\.tar\.gz"' \
-        | head -1 \
-        | sed 's/.*"\(https[^"]*\)"/\1/')
-fi
-
-[[ -z "$DOWNLOAD_URL" ]] && fail "No se encontró ningún binario. Visita: https://github.com/$REPO/releases"
-ok "URL: $DOWNLOAD_URL"
-
-TARBALL="/tmp/transcriptor-install.tar.gz"
-step "Descargando..."
-if command -v curl &>/dev/null; then
-    curl -fL --progress-bar -o "$TARBALL" "$DOWNLOAD_URL"
-else
-    wget -q --show-progress -O "$TARBALL" "$DOWNLOAD_URL"
-fi
-ok "Descarga completada"
-
-
-# ════════════════════════════════════════════════════════════════
-#  6. INSTALAR
-# ════════════════════════════════════════════════════════════════
-step "Instalando..."
-
-tar -xzf "$TARBALL" -C "$INSTALL_DIR"
-rm -f "$TARBALL"
-
-BINARY="$INSTALL_DIR/$APP_NAME"
-if [[ ! -f "$BINARY" ]]; then
-    BINARY=$(find "$INSTALL_DIR" -name "$APP_NAME" -type f | head -1)
-fi
-[[ -z "$BINARY" || ! -f "$BINARY" ]] && fail "No se encontró el binario tras la instalación."
-
-chmod +x "$BINARY"
-ok "Instalado: $BINARY"
-
-
-# ════════════════════════════════════════════════════════════════
-#  7. PATH
-# ════════════════════════════════════════════════════════════════
-step "Configurando PATH..."
-
-add_to_path() {
-    local dir="$1" rc="$2"
-    local line="export PATH=\"$dir:\$PATH\""
-    [[ -f "$rc" ]] && grep -qF "$dir" "$rc" && return
-    { echo ""; echo "# Transcriptor"; echo "$line"; } >> "$rc"
-    ok "Añadido a $rc"
+# Pregunta si/no. Lee del terminal y no de la entrada estandar: con
+# `curl | bash` la entrada estandar es el propio script.
+confirm() {
+    local answer=""
+    if [[ "$ASSUME_YES" == true ]] || ! { : </dev/tty; } 2>/dev/null; then return 0; fi
+    read -rp "    $1 [S/n]: " answer </dev/tty || return 0
+    [[ ! "$answer" =~ ^[nN] ]]
 }
 
-if [[ ":$PATH:" != *":$INSTALL_DIR:"* ]]; then
-    add_to_path "$INSTALL_DIR" "$HOME/.bashrc"
-    add_to_path "$INSTALL_DIR" "$HOME/.zshrc"
-    add_to_path "$INSTALL_DIR" "$HOME/.profile"
-    warn "Reinicia el terminal o ejecuta: source ~/.bashrc"
-else
-    ok "Ya estaba en el PATH"
-fi
+download() { # url destino
+    if have curl; then curl -fL --retry 3 --progress-bar -o "$2" "$1"
+    elif have wget; then wget -q --tries=3 -O "$2" "$1"
+    else fail "Se necesita curl o wget."; fi
+}
 
+as_root() {
+    if [[ "$(id -u)" == 0 ]]; then "$@"
+    elif have sudo; then sudo "$@"
+    else warn "Se necesitan permisos de administrador y no hay sudo: $*"; return 1; fi
+}
 
-# ════════════════════════════════════════════════════════════════
-#  8. DEPENDENCIAS
-# ════════════════════════════════════════════════════════════════
-step "Comprobando dependencias..."
+# -- Rutas ----------------------------------------------------
+detect_platform() {
+    case "$(uname -m)" in
+        x86_64|amd64)  ARCH="x86_64" ;;
+        aarch64|arm64) ARCH="aarch64" ;;
+        *) fail "Arquitectura '$(uname -m)' no soportada." ;;
+    esac
+    BIN_DIR="$HOME/.local/bin"
+    case "$(uname -s)" in
+        Linux)
+            PLATFORM="linux"
+            DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/transcriptor"
+            BINARY="$DATA_DIR/$APP"
+            DESKTOP="${XDG_DATA_HOME:-$HOME/.local/share}/applications/transcriptor.desktop" ;;
+        Darwin)
+            PLATFORM="macos"
+            DATA_DIR="$HOME/Library/Application Support/Transcriptor"
+            APP_BUNDLE="$HOME/Applications/Transcriptor.app"
+            BINARY="$APP_BUNDLE/Contents/MacOS/$APP" ;;
+        *) fail "Sistema '$(uname -s)' no soportado." ;;
+    esac
+}
 
-# ffmpeg
-if command -v ffmpeg &>/dev/null; then
-    ok "ffmpeg $(ffmpeg -version 2>&1 | head -1 | awk '{print $3}')"
-else
-    warn "ffmpeg NO instalado (necesario para transcribir archivos de vídeo/audio)."
-    if [[ "$PLATFORM" == "linux" ]]; then
-        info "  sudo apt install ffmpeg      (Debian/Ubuntu)"
-        info "  sudo dnf install ffmpeg      (Fedora)"
-        info "  sudo pacman -S ffmpeg         (Arch)"
-    elif [[ "$PLATFORM" == "macos" ]]; then
-        info "  brew install ffmpeg"
+# Permiso con el que Linux pide la contrasena para leer las huellas de voz.
+POLKIT_FILE="/usr/share/polkit-1/actions/io.github.victor-agullo.transcriptor.policy"
+
+install_polkit_policy() {
+    if [[ ! -d "$(dirname "$POLKIT_FILE")" ]]; then
+        warn "Este sistema no tiene polkit: el recuerdo de voces no estara disponible."; return
     fi
-fi
-
-# PulseAudio/PipeWire (Linux)
-if [[ "$PLATFORM" == "linux" ]]; then
-    if command -v pactl &>/dev/null; then
-        ok "PulseAudio/PipeWire disponible"
+    "$BINARY" --polkit-policy > "$TMP/policy" 2>/dev/null || return 0
+    if cmp -s "$TMP/policy" "$POLKIT_FILE"; then return; fi
+    if as_root install -m 644 "$TMP/policy" "$POLKIT_FILE"; then
+        ok "Permiso para proteger las huellas de voz con la contrasena del sistema"
     else
-        warn "pactl no encontrado (necesario para captura en tiempo real)."
-        info "  sudo apt install pulseaudio-utils"
+        warn "Sin este permiso no se podra activar el recuerdo de voces. Vuelve a ejecutar el instalador para reintentarlo."
     fi
-fi
+}
 
-# BlackHole (macOS)
-if [[ "$PLATFORM" == "macos" ]]; then
-    if system_profiler SPAudioDataType 2>/dev/null | grep -iq "blackhole\|soundflower\|loopback"; then
-        ok "Dispositivo de audio virtual detectado"
+uninstall() {
+    # Las huellas de voz son datos biometricos: no se conservan.
+    if [[ -x "$BINARY" ]]; then "$BINARY" --forget-voices 2>/dev/null || true; fi
+    rm -f "$DATA_DIR/voces.cifrado"
+    if [[ "$PLATFORM" == linux && -f "$POLKIT_FILE" ]]; then as_root rm -f "$POLKIT_FILE" || true; fi
+    rm -f "$BIN_DIR/$APP"
+    if [[ "$PLATFORM" == linux ]]; then
+        rm -f "$BINARY" "$DATA_DIR"/lib*.so* "$DESKTOP"
     else
-        warn "Para capturar audio del sistema en macOS instala BlackHole:"
-        info "  https://github.com/ExistentialAudio/BlackHole"
+        rm -rf "$APP_BUNDLE"
     fi
-fi
+    rm -rf "${DATA_DIR:?}/bin"
+    ok "Desinstalado. Se conservan los modelos en: $DATA_DIR/models"
+}
 
-# Avisos específicos por variante
-if [[ "$VARIANT" == "rocm" && "$ROCM_OK" == "false" ]]; then
-    warn "Recuerda instalar ROCm antes de ejecutar:"
-    info "  https://rocm.docs.amd.com/projects/install-on-linux/en/latest/"
-fi
+# -- Bibliotecas del sistema ----------------------------------
+# Cada paquete se instala por separado si el lote falla: los nombres cambian
+# entre versiones de una misma distribucion.
+install_packages() { # orden... -- paquetes...
+    local cmd=() p
+    while [[ "$1" != "--" ]]; do cmd+=("$1"); shift; done
+    shift
+    as_root "${cmd[@]}" "$@" && return 0
+    for p in "$@"; do as_root "${cmd[@]}" "$p" || warn "No se pudo instalar $p"; done
+}
 
-if [[ "$VARIANT" == "intel" && "$INTEL_SYCL_OK" == "false" ]]; then
-    warn "Recuerda instalar Intel oneAPI Base Toolkit antes de ejecutar:"
-    info "  https://www.intel.com/content/www/us/en/developer/tools/oneapi/base-toolkit-download.html"
-fi
+system_packages() { # run|build
+    local list=()
+    if have apt-get; then
+        as_root apt-get update -qq || warn "apt-get update ha fallado"
+        list=(ca-certificates curl xz-utils pulseaudio-utils libxkbcommon0 libxkbcommon-x11-0
+              libgl1 libegl1 libwayland-client0 libx11-xcb1 libxcursor1 libxi6 libxrandr2
+              libvulkan1 mesa-vulkan-drivers libgomp1 openssl ffmpeg)
+        [[ "$1" == build ]] && list+=(build-essential cmake pkg-config libclang-dev)
+        install_packages env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends -- "${list[@]}"
+    elif have dnf; then
+        list=(ca-certificates curl xz tar pulseaudio-utils libxkbcommon libxkbcommon-x11
+              mesa-libGL mesa-libEGL libwayland-client libX11-xcb libXcursor libXi libXrandr
+              vulkan-loader mesa-vulkan-drivers libgomp openssl-libs)
+        have ffmpeg || list+=(ffmpeg-free)
+        [[ "$1" == build ]] && list+=(gcc-c++ make cmake pkgconf clang-devel)
+        install_packages dnf install -y -q -- "${list[@]}"
+    elif have pacman; then
+        list=(ca-certificates curl xz tar libpulse libxkbcommon libxkbcommon-x11 libglvnd
+              libxcursor libxi libxrandr vulkan-icd-loader openssl gcc-libs ffmpeg)
+        [[ "$1" == build ]] && list+=(base-devel cmake clang)
+        install_packages pacman -Sy --needed --noconfirm -- "${list[@]}"
+    elif have zypper; then
+        list=(ca-certificates curl xz tar pulseaudio-utils libxkbcommon0 libxkbcommon-x11-0
+              Mesa-libGL1 Mesa-libEGL1 libXcursor1 libXi6 libXrandr2 libvulkan1 libgomp1 openssl ffmpeg)
+        [[ "$1" == build ]] && list+=(gcc-c++ make cmake pkg-config clang-devel)
+        install_packages zypper --non-interactive install -- "${list[@]}"
+    else
+        warn "Gestor de paquetes no reconocido. Instala ffmpeg, pulseaudio-utils y libxkbcommon."
+    fi
+}
 
-if [[ "$VARIANT" == "cuda" && "$CUDA_OK" == "false" ]]; then
-    warn "Recuerda instalar CUDA Runtime 12.x antes de ejecutar:"
-    info "  https://developer.nvidia.com/cuda-downloads"
-fi
+# Copia propia de ffmpeg, sin permisos de administrador.
+install_ffmpeg() {
+    if have ffmpeg || [[ -x "$DATA_DIR/bin/ffmpeg" ]]; then ok "ffmpeg disponible"; return; fi
+    local url found
+    if [[ "$PLATFORM" == macos ]]; then
+        local a=amd64; [[ "$ARCH" == aarch64 ]] && a=arm64
+        url="https://ffmpeg.martin-riedl.de/redirect/latest/macos/$a/release/ffmpeg.zip"
+    else
+        local a=linux64; [[ "$ARCH" == aarch64 ]] && a=linuxarm64
+        url="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-$a-gpl.tar.xz"
+    fi
+    mkdir -p "$TMP/ffmpeg" "$DATA_DIR/bin"
+    if download "$url" "$TMP/ffmpeg.pkg" &&
+        if [[ "$PLATFORM" == macos ]]; then unzip -q "$TMP/ffmpeg.pkg" -d "$TMP/ffmpeg"
+        else tar -xJf "$TMP/ffmpeg.pkg" -C "$TMP/ffmpeg"; fi; then
+        found="$(find "$TMP/ffmpeg" -type f -name ffmpeg | head -n 1)"
+        if [[ -n "$found" ]]; then
+            install -m 755 "$found" "$DATA_DIR/bin/ffmpeg"
+            ok "ffmpeg instalado en $DATA_DIR/bin"
+            return
+        fi
+    fi
+    warn "No se pudo instalar ffmpeg: la captura en vivo funcionara, pero no la transcripcion de archivos. Vuelve a ejecutar el instalador para reintentarlo."
+}
 
+# -- Variante segun el hardware -------------------------------
+has_library() { ldconfig -p 2>/dev/null | grep -F "$1" >/dev/null; }
 
-# ════════════════════════════════════════════════════════════════
-#  RESUMEN
-# ════════════════════════════════════════════════════════════════
-echo ""
-echo -e "${MAGENTA}  ═══════════════════════════════════════════${NC}"
-echo -e "${GREEN}   Instalación completada${NC}"
-echo -e "${MAGENTA}  ═══════════════════════════════════════════${NC}"
-echo ""
-echo -e "   Variante  : ${CYAN}${VARIANT_LABEL}${NC}"
-echo    "   Plataforma: $PLATFORM / $ARCH"
-echo    "   Binario   : $BINARY"
-echo ""
-echo    "   Para lanzar: transcriptor"
-echo -e "   ${GRAY}(puede requerir reiniciar el terminal)${NC}"
-echo ""
+# Lista de variantes de mas a menos rapida; se instala la primera que arranque.
+candidates() {
+    if [[ -n "$VARIANT" ]]; then echo "$VARIANT"; return; fi
+    if [[ "$PLATFORM" == macos ]]; then
+        if [[ "$ARCH" == aarch64 ]]; then echo metal; else echo cpu; fi
+        return
+    fi
+    if [[ "$ARCH" == aarch64 ]]; then echo cpu; return; fi
+    local vendors list=()
+    vendors="$(cat /sys/class/drm/card*/device/vendor 2>/dev/null || true)"
+    if [[ "$vendors" == *0x10de* ]] && has_library libcublas.so.12; then list+=(cuda); fi
+    if [[ "$vendors" == *0x1002* ]] && { has_library libhipblas.so || [[ -d /opt/rocm/lib ]]; }; then list+=(rocm); fi
+    if [[ "$vendors" == *0x8086* && -d /opt/intel/oneapi ]]; then list+=(intel); fi
+    if [[ "$vendors" =~ 0x(10de|1002|8086) ]]; then list+=(vulkan); fi
+    list+=(cpu)
+    echo "${list[@]}"
+}
+
+artifact() {
+    if [[ "$PLATFORM" == macos ]]; then
+        if [[ "$ARCH" == aarch64 ]]; then echo "transcriptor-macos-apple-silicon-metal"; else echo "transcriptor-macos-intel-cpu"; fi
+    else
+        echo "transcriptor-linux-$ARCH-$1"
+    fi
+}
+
+install_prebuilt() {
+    local v dir
+    for v in $(candidates); do
+        dir="$TMP/$v"; mkdir -p "$dir"
+        step "Descargando la variante '$v'..."
+        if ! download "$BASE_URL/$(artifact "$v").tar.gz" "$dir.tar.gz"; then
+            warn "No disponible: $(artifact "$v")"; continue
+        fi
+        tar -xzf "$dir.tar.gz" -C "$dir"
+        # Se comprueba que arranca en este equipo antes de darla por buena.
+        if "$dir/$APP" --version >/dev/null 2>"$dir.log"; then
+            place_files "$dir"; INSTALLED_VARIANT="$v"; return 0
+        fi
+        warn "La variante '$v' no funciona en este equipo: $(head -n 1 "$dir.log")"
+    done
+    return 1
+}
+
+place_files() { # directorio con el binario y, si hace falta, sus bibliotecas
+    mkdir -p "$(dirname "$BINARY")" "$DATA_DIR/models" "$BIN_DIR"
+    # `install` crea un archivo nuevo: permite actualizar con el programa abierto.
+    install -m 755 "$1/$APP" "$BINARY"
+    local lib
+    for lib in "$1"/*.so* "$1"/*.dylib; do
+        if [[ -f "$lib" ]]; then install -m 755 "$lib" "$(dirname "$BINARY")/"; fi
+    done
+}
+
+# -- Compilacion desde el codigo ------------------------------
+install_from_source() {
+    step "Compilando desde el codigo fuente (puede tardar 10-20 minutos)..."
+    local src here features=() v="${VARIANT:-}"
+    if [[ "$PLATFORM" == linux ]]; then
+        system_packages build
+    else
+        if ! xcode-select -p >/dev/null 2>&1; then
+            xcode-select --install || true
+            fail "Acepta la instalacion de las herramientas de Apple y vuelve a ejecutar este instalador."
+        fi
+        if ! have cmake; then
+            have brew || fail "Para compilar en macOS instala antes Homebrew (https://brew.sh)."
+            brew install cmake
+        fi
+        [[ -z "$v" && "$ARCH" == aarch64 ]] && v=metal
+    fi
+    if ! have cargo && [[ ! -x "$HOME/.cargo/bin/cargo" ]]; then
+        download https://sh.rustup.rs "$TMP/rustup.sh"
+        sh "$TMP/rustup.sh" -y --profile minimal
+    fi
+    export PATH="$HOME/.cargo/bin:$PATH"
+
+    here="$(cd "$(dirname "${BASH_SOURCE[0]:-.}")" && pwd)"
+    if [[ -f "$here/Cargo.toml" && -f "$here/src/ui.rs" ]]; then
+        src="$here"
+    else
+        src="$TMP/src"; mkdir -p "$src"
+        download "https://github.com/$REPO/archive/HEAD.tar.gz" "$TMP/src.tar.gz"
+        tar -xzf "$TMP/src.tar.gz" -C "$src" --strip-components=1
+    fi
+    if [[ -n "$v" && "$v" != cpu ]]; then features=(--features "$v"); fi
+    (cd "$src" && CARGO_TARGET_DIR="$TMP/target" cargo build --release --locked ${features[@]+"${features[@]}"})
+    mkdir -p "$TMP/built"
+    cp "$TMP/target/release/$APP" "$TMP/built/"
+    "$TMP/built/$APP" --version >/dev/null || fail "El programa compilado no arranca."
+    place_files "$TMP/built"; INSTALLED_VARIANT="${v:-cpu} (compilada)"
+}
+
+# -- Accesos --------------------------------------------------
+add_to_path() {
+    ln -sf "$BINARY" "$BIN_DIR/$APP"
+    [[ ":$PATH:" == *":$BIN_DIR:"* ]] && return
+    local rc rcs=("$HOME/.profile")
+    [[ -f "$HOME/.bashrc" ]] && rcs+=("$HOME/.bashrc")
+    [[ "$PLATFORM" == macos || -f "$HOME/.zshrc" ]] && rcs+=("$HOME/.zshrc")
+    for rc in "${rcs[@]}"; do
+        if ! grep -qsF "# Transcriptor" "$rc"; then
+            # shellcheck disable=SC2016  # $HOME y $PATH se expanden al abrir el terminal
+            printf '\n# Transcriptor\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "$rc"
+        fi
+    done
+    warn "Abre un terminal nuevo para poder usar la orden '$APP'."
+}
+
+linux_launcher() {
+    mkdir -p "$(dirname "$DESKTOP")"
+    cat > "$DESKTOP" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Transcriptor
+Comment=Transcripcion local con identificacion de hablantes
+Exec="$BINARY"
+Icon=audio-input-microphone
+Terminal=false
+Categories=AudioVideo;Audio;
+EOF
+    ok "Acceso en el menu de aplicaciones"
+}
+
+# macOS solo concede el microfono a aplicaciones que declaran para que lo usan.
+macos_bundle() {
+    cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>Transcriptor</string>
+  <key>CFBundleIdentifier</key><string>com.github.victor-agullo.transcriptor</string>
+  <key>CFBundleExecutable</key><string>$APP</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>Para transcribir lo que se dice por el microfono.</string>
+  <key>NSAudioCaptureUsageDescription</key><string>Para transcribir el audio que suena en el equipo.</string>
+</dict></plist>
+EOF
+    codesign --force --deep --sign - "$APP_BUNDLE" || warn "No se pudo firmar la aplicacion."
+    ok "Aplicacion en $APP_BUNDLE"
+}
+
+main() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --yes|-y) ASSUME_YES=true ;;
+            --variant) VARIANT="${2:?falta el nombre de la variante}"; shift ;;
+            --from-source) FROM_SOURCE=true ;;
+            --uninstall) UNINSTALL=true ;;
+            *) fail "Opcion desconocida: $1" ;;
+        esac
+        shift
+    done
+
+    printf '%s\n' "Transcriptor - Instalador para Linux y macOS"
+    detect_platform
+    if [[ "$UNINSTALL" == true ]]; then uninstall; return; fi
+    ok "Sistema: $PLATFORM $ARCH"
+    TMP="$(mktemp -d)"
+    trap 'rm -rf "$TMP"' EXIT
+
+    if [[ "$PLATFORM" == linux ]]; then
+        step "Bibliotecas del sistema..."
+        if confirm "Instalar las bibliotecas necesarias (pide permisos de administrador)?"; then
+            system_packages run
+        fi
+    fi
+
+    if [[ "$FROM_SOURCE" == true ]]; then
+        install_from_source
+    elif ! install_prebuilt; then
+        warn "No hay ningun binario que funcione en este equipo."
+        confirm "Compilarlo desde el codigo fuente?" || fail "Instalacion cancelada."
+        install_from_source
+    fi
+
+    step "Configurando..."
+    if [[ "$PLATFORM" == macos ]]; then macos_bundle; else linux_launcher; fi
+    install_ffmpeg
+    add_to_path
+    if [[ "$PLATFORM" == linux ]]; then install_polkit_policy; fi
+    if [[ "$PLATFORM" == linux ]] && ! have parecord; then
+        warn "Falta parecord (paquete pulseaudio-utils): no se podra capturar en vivo."
+    fi
+
+    step "Instalacion completada"
+    ok "Variante: $INSTALLED_VARIANT"
+    ok "Programa: $BINARY"
+    ok "La primera transcripcion descarga los modelos (1,6 GB) en $DATA_DIR/models"
+}
+
+# Todo dentro de una funcion: si la descarga por tuberia se corta, no se ejecuta a medias.
+main "$@"

@@ -1,7 +1,8 @@
 use std::sync::mpsc::Sender;
+
+use crate::diarize::{Correction, SpeakerVoice};
+
 pub const WHISPER_SAMPLE_RATE: u32 = 16000;
-pub const CHUNK_DURATION_SECS: u32 = 5;
-pub const SILENCE_THRESHOLD: f32 = 0.1;
 
 // ── Tipos de fuente de audio ──────────────────────────────────────────────
 
@@ -59,8 +60,8 @@ impl LanguageConfig {
             Some("de") => "Deutsch",
             Some("it") => "Italiano",
             Some("pt") => "Português",
-            Some("zh") => "中文",
-            Some("ja") => "日本語",
+            Some("zh") => "Chino",
+            Some("ja") => "Japonés",
             Some(other) => other,
         }
     }
@@ -82,8 +83,8 @@ pub const SOURCE_LANGUAGES: &[(&str, Option<&'static str>)] = &[
     ("Deutsch",         Some("de")),
     ("Italiano",        Some("it")),
     ("Português",       Some("pt")),
-    ("中文",            Some("zh")),
-    ("日本語",          Some("ja")),
+    ("Chino",           Some("zh")),
+    ("Japonés",         Some("ja")),
 ];
 
 // ── Configuración de diarización ──────────────────────────────────────────
@@ -102,7 +103,7 @@ pub struct DiarizeConfig {
     pub mode: DiarizeMode,
     /// Nº de hablantes (solo en modo Manual).
     pub num_speakers: usize,
-    /// Umbral de similitud coseno (solo en modo Auto, 0.0–1.0).
+    /// Similitud a partir de la cual dos voces son la misma (solo en modo Auto).
     pub threshold: f32,
 }
 
@@ -126,6 +127,8 @@ pub struct SpeakerInfo {
     pub label: String,
     /// Color RGB.
     pub color: (u8, u8, u8),
+    /// El nombre lo ha puesto el programa al reconocer la voz.
+    pub recognized: bool,
 }
 
 /// Paleta de colores distinguibles para hablantes.
@@ -147,8 +150,29 @@ impl SpeakerInfo {
             id,
             label: format!("Speaker {}", id + 1),
             color,
+            recognized: false,
         }
     }
+
+    /// Conserva el nombre provisional («Speaker 1»).
+    pub fn is_unnamed(&self) -> bool {
+        self.label == Self::new(self.id).label
+    }
+
+    /// El usuario le ha puesto nombre.
+    pub fn is_named(&self) -> bool {
+        !self.recognized && !self.label.trim().is_empty() && !self.is_unnamed()
+    }
+}
+
+/// «Ana», o «Ana + Luis» si hablan a la vez.
+pub fn speaker_names(speakers: &[SpeakerInfo], speaker: Option<usize>, also: Option<usize>) -> Option<String> {
+    let name = |id: Option<usize>| id.and_then(|id| speakers.get(id)).map(|s| s.label.as_str());
+    let first = name(speaker)?;
+    Some(match name(also) {
+        Some(second) => format!("{first} + {second}"),
+        None => first.into(),
+    })
 }
 
 // ── Segmento de transcripción (con speaker) ──────────────────────────────
@@ -167,6 +191,20 @@ pub struct TranscriptSegment {
     pub text: String,
     /// ID de hablante (None si la diarización está desactivada).
     pub speaker_id: Option<usize>,
+    /// Segunda persona que habla a la vez.
+    pub also: Option<usize>,
+}
+
+/// Línea de la transcripción en vivo.
+#[derive(Clone, Debug)]
+pub struct LiveLine {
+    pub id: u64,
+    /// Nombre de la fuente de audio (interlocutor configurado).
+    pub name: String,
+    pub text: String,
+    pub speaker_id: Option<usize>,
+    /// Segunda persona que habla a la vez.
+    pub also: Option<usize>,
 }
 
 // ── Entrada de timeline de diarización ────────────────────────────────────
@@ -182,12 +220,20 @@ pub struct TimelineEntry {
 
 pub enum AudioMessage {
     Status(String),
-    Transcription {
-        text: String,
+    Line {
+        id: u64,
         name: String,
+        text: String,
         speaker_id: Option<usize>,
+        also: Option<usize>,
     },
+    /// Correcciones de hablante sobre líneas ya enviadas.
+    Speakers(Vec<Correction>),
+    /// Voz media de cada hablante hasta ahora.
+    Voices(Vec<SpeakerVoice>),
     Error(String),
+    /// Se ha transcrito todo el audio y liberado la memoria; no llegarán más mensajes.
+    Finished,
 }
 
 // ── Mensajes de comunicación vídeo → UI ───────────────────────────────────
@@ -202,13 +248,17 @@ pub enum VideoMessage {
         duration_secs: f64,
         text: String,
         speaker_id: Option<usize>,
+        also: Option<usize>,
     },
+    /// Voz media de cada hablante.
+    Voices(Vec<SpeakerVoice>),
     /// Timeline de diarización (para la visualización).
     Timeline {
         entries: Vec<TimelineEntry>,
         num_speakers: usize,
         total_duration: f64,
     },
+    /// Archivo transcrito y memoria liberada.
     Done,
     Error(String),
     /// Aviso de diarización — se muestra persistentemente, no lo sobreescribe el progreso de Whisper.
@@ -227,3 +277,37 @@ pub enum View {
 // ── Alias ─────────────────────────────────────────────────────────────────
 
 pub type UiSender = Sender<AudioMessage>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn language_labels() {
+        let label = |source_lang, translate_to_english| {
+            let c = LanguageConfig { source_lang, translate_to_english };
+            (c.source_label(), c.dest_label())
+        };
+        for (_, code) in SOURCE_LANGUAGES {
+            assert!(!label(*code, false).0.is_empty());
+        }
+        assert_eq!(label(Some("es"), false), ("Español", "Original (sin traducción)"));
+        assert_eq!(label(Some("ru"), true), ("ru", "English (traducir)"));
+        assert_eq!(LanguageConfig::default().source_label(), "English");
+    }
+
+    #[test]
+    fn speakers_get_distinct_colors() {
+        assert_eq!(SpeakerInfo::new(0).label, "Speaker 1");
+        assert_ne!(SpeakerInfo::new(0).color, SpeakerInfo::new(1).color);
+        assert_eq!(SpeakerInfo::new(8).color, SpeakerInfo::new(0).color);
+
+        let mut speakers = vec![SpeakerInfo::new(0), SpeakerInfo::new(1)];
+        assert!(!speakers[0].is_named());
+        speakers[0].label = "Ana".into();
+        assert!(speakers[0].is_named());
+        assert_eq!(speaker_names(&speakers, Some(0), Some(1)).unwrap(), "Ana + Speaker 2");
+        assert_eq!(speaker_names(&speakers, Some(0), None).unwrap(), "Ana");
+        assert!(speaker_names(&speakers, None, Some(1)).is_none());
+    }
+}

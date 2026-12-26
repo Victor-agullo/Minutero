@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN" "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Transcriptor</vendor>
+  <vendor_url>https://github.com/Victor-agullo/Minutero</vendor_url>
+  <action id="io.github.victor-agullo.transcriptor.voiceprints">
+    <description>Read stored voiceprints</description>
+    <description xml:lang="es">Leer las huellas de voz guardadas</description>
+    <message>Enter your password to access the voiceprints stored by Transcriptor</message>
+    <message xml:lang="es">Escribe tu contraseña para acceder a las huellas de voz guardadas por Transcriptor</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <!-- La contraseña de la propia persona, cada vez (sin recordarla). -->
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+</policyconfig>
