@@ -206,8 +206,11 @@ impl VoiceMemory {
             if heard.saved.get(&voice.speaker).is_some_and(|s| named && s.name == name) {
                 continue;
             }
-            // Se ha cambiado el nombre después de guardar: se deshace lo guardado.
-            if let Some(old) = heard.saved.remove(&voice.speaker) {
+            // Se ha cambiado el nombre después de guardar: se deshace lo guardado, salvo que
+            // la huella se haya borrado entretanto (deshacerlo la recuperaría).
+            if let Some(old) = heard.saved.remove(&voice.speaker)
+                && find(&known, &old.name).is_some()
+            {
                 known.retain(|v| !same_name(&v.name, &old.name));
                 known.extend(old.previous.clone());
                 self.submit(move |book| {
@@ -304,6 +307,31 @@ pub mod tests {
 
     fn known(m: &VoiceMemory) -> Vec<&str> {
         m.voices.iter().flatten().map(|v| v.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_deleted_voice_does_not_come_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut m, _) = memory(dir.path());
+        m.unlock();
+        settle(&mut m);
+        let mut people = speakers(1);
+        people[0].label = "Ana".into();
+        m.remember(&mut heard(&[(0, 20)]), &people);
+        // En la segunda reunión se la reconoce y se actualiza su huella.
+        let (mut second, mut people) = (heard(&[(0, 20)]), speakers(1));
+        m.name_speakers(&second, &mut people);
+        m.remember(&mut second, &people);
+        settle(&mut m);
+        assert_eq!((people[0].label.as_str(), m.count), ("Ana", 1));
+
+        m.query = "Ana".into();
+        m.delete();
+        settle(&mut m);
+        m.name_speakers(&second, &mut people);
+        m.remember(&mut second, &people);
+        settle(&mut m);
+        assert_eq!((known(&m).len(), m.count), (0, 0));
     }
 
     #[test]

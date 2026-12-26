@@ -1777,10 +1777,11 @@ mod tests {
     }
 
     /// Espera a que el hilo de trabajo termine.
+    #[track_caller]
     fn wait(h: &mut App, done: impl Fn(&TranscriptorApp) -> bool) {
         let limit = std::time::Instant::now() + Duration::from_secs(30);
         while !done(h.state()) {
-            assert!(std::time::Instant::now() < limit, "el hilo de trabajo no responde");
+            assert!(std::time::Instant::now() < limit, "sin respuesta: {}", h.state().voice_memory.status);
             thread::sleep(Duration::from_millis(20));
             h.step();
         }
