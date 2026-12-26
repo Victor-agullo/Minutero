@@ -14,7 +14,7 @@
 #endif
 
 [Setup]
-AppId={{9E7F8A3C-B2D4-4E8F-A1C3-7D5E2F9B0A8C}
+AppId={9E7F8A3C-B2D4-4E8F-A1C3-7D5E2F9B0A8C}
 AppName=Transcriptor
 AppVersion={#MyAppVersion}
 AppPublisher=Victor Agullo
