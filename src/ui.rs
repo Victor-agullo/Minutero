@@ -2294,8 +2294,8 @@ mod tests {
         for file in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("src")).unwrap() {
             let path = file.unwrap().path();
             let source = std::fs::read_to_string(&path).unwrap();
-            let shown = source.split("#[cfg(test)]\n").next().unwrap();
-            for line in shown.lines().filter(|l| !l.trim_start().starts_with("//")) {
+            let shown = source.lines().take_while(|l| *l != "#[cfg(test)]");
+            for line in shown.filter(|l| !l.trim_start().starts_with("//")) {
                 let text = line.split(" // ").next().unwrap();
                 let absent = |c: &char| !ctx.fonts_mut(|f| f.has_glyph(&egui::FontId::default(), *c));
                 missing.extend(text.chars().filter(|c| !c.is_ascii() && *c != '。').filter(absent));
