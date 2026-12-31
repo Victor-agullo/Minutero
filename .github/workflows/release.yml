@@ -60,6 +60,7 @@ jobs:
           - backend: vulkan
             artifact: transcriptor-linux-x86_64-vulkan
             features: vulkan
+            optional: true
 
           - backend: cpu
             artifact: transcriptor-linux-x86_64-cpu
@@ -217,14 +218,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # CUDA 12 no admite Visual Studio 2026, el de windows-latest.
           - backend: cuda
             artifact: transcriptor-windows-x86_64-cuda
             features: cuda
             optional: true
+            runner: windows-2022
 
           - backend: vulkan
             artifact: transcriptor-windows-x86_64-vulkan
             features: vulkan
+            optional: true
 
           - backend: cpu
             artifact: transcriptor-windows-x86_64-cpu
@@ -232,8 +236,11 @@ jobs:
 
     # Si falla una variante opcional, los instaladores usan la siguiente.
     continue-on-error: ${{ matrix.optional || false }}
-    runs-on: windows-latest
+    runs-on: ${{ matrix.runner || 'windows-latest' }}
     name: "Windows — ${{ matrix.artifact }}"
+    env:
+      # Ruta corta: la compilación de Vulkan supera los 260 caracteres que admite Windows.
+      CARGO_TARGET_DIR: 'C:\t'
 
     steps:
       - uses: actions/checkout@v4
@@ -248,9 +255,9 @@ jobs:
 
       - name: CUDA Toolkit
         if: matrix.backend == 'cuda'
-        uses: Jimver/cuda-toolkit@v0.2.15
+        uses: Jimver/cuda-toolkit@v0.2.36
         with:
-          cuda: '12.4.0'
+          cuda: '12.9.1'
 
       - name: Vulkan SDK
         if: matrix.backend == 'vulkan'
@@ -267,8 +274,8 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
-          key: windows-${{ matrix.backend }}-${{ hashFiles('**/Cargo.lock') }}
+            C:\t
+          key: windows-v2-${{ matrix.backend }}-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Compilar
         run: cargo build --release --locked --target x86_64-pc-windows-msvc --features "${{ matrix.features }}"
@@ -281,7 +288,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory dist | Out-Null
-          Copy-Item target\x86_64-pc-windows-msvc\release\transcriptor.exe dist
+          Copy-Item C:\t\x86_64-pc-windows-msvc\release\transcriptor.exe dist
           $vs  = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
           $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory | Select-Object -Last 1
           Copy-Item "$($crt.FullName)\*.dll" dist
@@ -396,7 +403,7 @@ jobs:
         id: tag
         shell: pwsh
         run: |
-          $t = if ("${{ github.ref_name }}" -and "${{ github.ref_name }}" -ne "refs/heads/main") {
+          $t = if ("${{ github.ref_type }}" -eq "tag") {
             "${{ github.ref_name }}"
           } else { "dev-$(Get-Date -Format 'yyyyMMdd-HHmmss')" }
           "name=$t" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
@@ -423,9 +430,58 @@ jobs:
           path: Install-Transcriptor.exe
 
 
+  # ── Probar los instaladores ──────────────────────────────────────────────
+  # Con los archivos que se van a publicar, servidos desde la propia máquina. Si un
+  # instalador no funciona, no se publica nada.
+  test-installers:
+    needs: [build-linux, build-windows, build-windows-installer]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $server = Start-Process python -ArgumentList '-m http.server 8000 --bind 127.0.0.1 --directory artifacts' -PassThru -NoNewWindow
+          Start-Sleep -Seconds 3
+          try {
+            # powershell.exe es Windows PowerShell 5.1, el que hay en cualquier equipo.
+            foreach ($variant in '', 'cpu') {
+              $dir = Join-Path $env:RUNNER_TEMP "instalado-$variant"
+              $extra = if ($variant) { @('-Variant', $variant) } else { @() }
+              powershell.exe -NoProfile -ExecutionPolicy Bypass -File install.ps1 -BaseUrl http://127.0.0.1:8000 -InstallDir $dir @extra
+              if ($LASTEXITCODE -ne 0) { throw "install.ps1 ha fallado (variante '$variant')" }
+              foreach ($file in 'transcriptor.exe', 'ffmpeg.exe') {
+                if (-not (Test-Path "$dir\$file") -and -not ($file -eq 'ffmpeg.exe' -and (Get-Command ffmpeg -ErrorAction SilentlyContinue))) { throw "Falta $file" }
+              }
+            }
+          } finally { Stop-Process -Id $server.Id -ErrorAction SilentlyContinue }
+
+      - name: Linux
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m http.server 8000 --bind 127.0.0.1 --directory artifacts &
+          sleep 3
+          TRANSCRIPTOR_BASE_URL=http://127.0.0.1:8000 bash install.sh --yes --variant cpu | tee install.log
+          # Si la descarga fallara, compilaría el programa y parecería que todo va bien.
+          grep -q 'Variante: cpu$' install.log
+          "$HOME/.local/bin/transcriptor" --version
+
+
   # ── Release unificado — todos los artefactos en una sola release ─────────
   release:
-    needs: [build-linux, build-windows, build-macos, build-windows-installer]
+    needs: [build-linux, build-windows, build-macos, build-windows-installer, test-installers]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
     permissions:
@@ -453,9 +509,15 @@ jobs:
           cp install.ps1 Install.bat install.sh artifacts/
           # Sin estos archivos los instaladores no funcionarían.
           cd artifacts && ls -lh Install-Transcriptor.exe \
-            transcriptor-windows-x86_64-{cpu,vulkan}.zip \
-            transcriptor-linux-{x86_64-cpu,x86_64-vulkan,aarch64-cpu}.tar.gz \
+            transcriptor-windows-x86_64-cpu.zip \
+            transcriptor-linux-{x86_64-cpu,aarch64-cpu}.tar.gz \
             transcriptor-macos-apple-silicon-metal.tar.gz
+          # Sin las demás se usa una variante más lenta.
+          for f in transcriptor-windows-x86_64-{cuda,vulkan}.zip \
+            transcriptor-linux-x86_64-{cuda,vulkan,rocm,intel}.tar.gz \
+            transcriptor-macos-intel-cpu.tar.gz; do
+            [ -f "$f" ] || echo "::warning title=Variante sin publicar::$f"
+          done
 
       - name: Release unificado
         uses: softprops/action-gh-release@v2
@@ -493,3 +555,14 @@ jobs:
             artifacts/transcriptor-macos-apple-silicon-metal.tar.gz
           generate_release_notes: false
           make_latest: true
+
+      # La dirección que usan los instaladores apunta siempre a la última versión.
+      - name: Comprobar las descargas publicadas
+        run: |
+          for f in Install-Transcriptor.exe Install.bat install.ps1 install.sh \
+            transcriptor-windows-x86_64-cpu.zip transcriptor-linux-x86_64-cpu.tar.gz \
+            transcriptor-macos-apple-silicon-metal.tar.gz; do
+            curl -fsSIL --retry 5 --retry-all-errors --retry-delay 5 -o /dev/null \
+              "https://github.com/${{ github.repository }}/releases/latest/download/$f" ||
+              { echo "::error::No se puede descargar $f"; exit 1; }
+          done

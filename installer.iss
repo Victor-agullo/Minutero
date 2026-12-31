@@ -71,10 +71,10 @@ begin
     Exit;
   WizardForm.StatusLabel.Caption := 'Descargando Transcriptor. Puede tardar varios minutos...';
   Params := '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{tmp}\install.ps1') +
-    '" -NoShortcut -BaseUrl "https://github.com/{#Repo}/releases/latest/download" -InstallDir "' +
+    '" -NoShortcut -PauseOnError -BaseUrl "https://github.com/{#Repo}/releases/latest/download" -InstallDir "' +
     ExpandConstant('{app}') + '"';
   { La consola queda visible para que se vea el avance de la descarga. }
   if (not Exec('powershell.exe', Params, '', SW_SHOWNORMAL, ewWaitUntilTerminated, Code)) or (Code <> 0) then
     MsgBox('No se pudo completar la instalacion.' + #13#10 +
-      'Comprueba la conexion a internet y vuelve a ejecutar el instalador.', mbError, MB_OK);
+      'El motivo se ha mostrado en la ventana de la consola.', mbError, MB_OK);
 end;

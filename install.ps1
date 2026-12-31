@@ -17,18 +17,43 @@ param(
     [string]$Variant = '',
     [string]$BaseUrl = 'https://github.com/Victor-agullo/Minutero/releases/latest/download',
     # Lo usa Install-Transcriptor.exe, que crea sus propios accesos directos.
-    [switch]$NoShortcut
+    [switch]$NoShortcut,
+    # Tambien suyo: sin esto la ventana se cierra antes de poder leer el error.
+    [switch]$PauseOnError
 )
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference    = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
+# Proxy de empresa: se usan las credenciales de la sesion.
+if ([Net.WebRequest]::DefaultWebProxy) {
+    [Net.WebRequest]::DefaultWebProxy.Credentials = [Net.CredentialCache]::DefaultCredentials
+}
+
 function Write-Step([string]$Message) { Write-Host "`n[*] $Message" -ForegroundColor Cyan }
 function Write-OK([string]$Message)   { Write-Host "    [OK] $Message" -ForegroundColor Green }
 function Write-Warn([string]$Message) { Write-Host "    [!]  $Message" -ForegroundColor Yellow }
 
 $FfmpegUrl = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip'
+
+# Descarga con reintentos. Devuelve '' si va bien o el motivo del fallo; 'no publicado' si
+# el servidor responde que el archivo no existe (reintentar no serviria de nada).
+function Get-RemoteFile([string]$Uri, [string]$OutFile) {
+    $reason = ''
+    foreach ($attempt in 1..3) {
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $OutFile
+            return ''
+        } catch {
+            $reason = $_.Exception.Message
+            $response = $_.Exception.PSObject.Properties['Response']
+            if ($response -and $response.Value -and [int]$response.Value.StatusCode -eq 404) { return 'no publicado' }
+            if ($attempt -lt 3) { Start-Sleep -Seconds (3 * $attempt) }
+        }
+    }
+    return $reason
+}
 
 # Variantes de mas a menos rapida segun la tarjeta grafica.
 function Get-Candidates {
@@ -46,7 +71,7 @@ function Get-Candidates {
 }
 
 # Arranca el programa con --version. Evita el cuadro de dialogo de Windows
-# cuando falta una DLL, que dejaria el instalador esperando.
+# cuando falta una DLL, que dejaria el instalador esperando. Devuelve '' o el motivo.
 function Test-Program([string]$Exe) {
     try {
         Add-Type -Namespace Transcriptor -Name Native -ErrorAction SilentlyContinue `
@@ -55,32 +80,49 @@ function Test-Program([string]$Exe) {
     } catch { Write-Verbose 'SetErrorMode no disponible' }
     try {
         $process = Start-Process -FilePath $Exe -ArgumentList '--version' -PassThru -WindowStyle Hidden
-        if (-not $process.WaitForExit(30000)) { $process.Kill(); return $false }
-        return $process.ExitCode -eq 0
-    } catch { return $false }
+        # Sin pedir antes el Handle, Windows PowerShell 5.1 deja ExitCode vacio.
+        $null = $process.Handle
+        if (-not $process.WaitForExit(30000)) { $process.Kill(); return 'no responde' }
+        switch ($process.ExitCode) {
+            0           { return '' }
+            -1073741515 { return 'falta una DLL o el controlador de la tarjeta grafica' }
+            -1073741795 { return 'el procesador es demasiado antiguo' }
+            default     { return 'termina con el codigo 0x{0:X8}' -f $process.ExitCode }
+        }
+    } catch { return $_.Exception.Message }
 }
 
 function Install-Program([string]$Temp) {
+    $published = $false
     foreach ($name in Get-Candidates) {
         Write-Step "Descargando la variante '$name'..."
         $zip = Join-Path $Temp "$name.zip"
         $dir = Join-Path $Temp $name
-        try {
-            Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/transcriptor-windows-x86_64-$name.zip" -OutFile $zip
-            Expand-Archive -Path $zip -DestinationPath $dir -Force
-        } catch {
-            Write-Warn "No disponible: $($_.Exception.Message)"
+        $url = "$BaseUrl/transcriptor-windows-x86_64-$name.zip"
+        $problem = Get-RemoteFile $url $zip
+        if ($problem -ne 'no publicado') { $published = $true }
+        if ($problem) {
+            Write-Warn "No disponible ($problem): $url"
             continue
         }
-        if (Test-Program (Join-Path $dir 'transcriptor.exe')) {
+        try { Expand-Archive -Path $zip -DestinationPath $dir -Force }
+        catch {
+            Write-Warn "No se pudo descomprimir: $($_.Exception.Message)"
+            continue
+        }
+        $problem = Test-Program (Join-Path $dir 'transcriptor.exe')
+        if (-not $problem) {
             New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
             Copy-Item -Path (Join-Path $dir '*') -Destination $InstallDir -Recurse -Force
             Write-OK "Variante '$name' instalada en $InstallDir"
             return
         }
-        Write-Warn "La variante '$name' no funciona en este equipo."
+        Write-Warn "La variante '$name' no funciona en este equipo: $problem."
     }
-    throw 'No se pudo instalar ninguna variante. Comprueba la conexion a internet.'
+    if (-not $published) {
+        throw "La ultima version publicada no incluye el programa para Windows. No es un problema de este equipo ni de la conexion: hay que publicar una version completa. Buscado en: $BaseUrl"
+    }
+    throw 'No se pudo instalar ninguna variante. Los motivos estan en los avisos anteriores.'
 }
 
 function Install-Ffmpeg([string]$Temp) {
@@ -93,13 +135,15 @@ function Install-Ffmpeg([string]$Temp) {
     try {
         $zip = Join-Path $Temp 'ffmpeg.zip'
         $dir = Join-Path $Temp 'ffmpeg'
-        Invoke-WebRequest -UseBasicParsing -Uri $FfmpegUrl -OutFile $zip
+        $problem = Get-RemoteFile $FfmpegUrl $zip
+        if ($problem) { throw $problem }
         Expand-Archive -Path $zip -DestinationPath $dir -Force
         $exe = Get-ChildItem -Path $dir -Recurse -Filter 'ffmpeg.exe' | Select-Object -First 1
         Copy-Item -Path $exe.FullName -Destination $target -Force
         Write-OK 'ffmpeg instalado'
     } catch {
-        Write-Warn 'No se pudo instalar ffmpeg: la captura en vivo funcionara, pero no la transcripcion de archivos. Vuelve a ejecutar el instalador para reintentarlo.'
+        Write-Warn "No se pudo instalar ffmpeg ($($_.Exception.Message))."
+        Write-Warn 'La captura en vivo funcionara, pero no la transcripcion de archivos. Vuelve a ejecutar el instalador para reintentarlo.'
     }
 }
 
@@ -126,6 +170,7 @@ try {
     Write-OK 'La primera transcripcion descarga los modelos (1,6 GB).'
 } catch {
     Write-Host "    [X]  $($_.Exception.Message)" -ForegroundColor Red
+    if ($PauseOnError) { [void](Read-Host '    Pulsa Intro para cerrar') }
     exit 1
 } finally {
     Remove-Item -Path $temp -Recurse -Force -ErrorAction SilentlyContinue
