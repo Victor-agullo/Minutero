@@ -14,7 +14,7 @@ on:
 #    · linux-x86_64-vulkan    — NVIDIA, AMD e Intel solo con su controlador
 #    · linux-x86_64-cuda      — NVIDIA  (requiere CUDA 12.x instalado)
 #    · linux-x86_64-rocm      — AMD     (requiere ROCm 6.x instalado)
-#    · linux-x86_64-intel     — Intel   (requiere oneAPI instalado)
+#    · linux-x86_64-intel     — Intel   (requiere oneAPI 2025 instalado)
 #
 #  Windows (DLL necesarias incluidas):
 #    · windows-x86_64-cpu, -vulkan, -cuda
@@ -140,14 +140,12 @@ jobs:
             https://apt.repos.intel.com/oneapi all main" \
             | sudo tee /etc/apt/sources.list.d/oneAPI.list
           sudo apt-get update
+          # whisper.cpp usa syclcompat, que oneAPI 2026 ya no incluye.
           sudo apt-get install -y \
-            intel-oneapi-compiler-dpcpp-cpp \
-            intel-oneapi-mkl \
-            intel-oneapi-mkl-devel \
-            intel-oneapi-dnnl \
-            intel-oneapi-dnnl-devel \
-            intel-oneapi-tbb \
-            intel-oneapi-tbb-devel \
+            intel-oneapi-compiler-dpcpp-cpp-2025.3 \
+            intel-oneapi-mkl-devel-2025.3 \
+            intel-oneapi-dnnl-devel-2025.3 \
+            intel-oneapi-tbb-devel-2022.3 \
             opencl-headers \
             ocl-icd-opencl-dev
 
@@ -239,7 +237,8 @@ jobs:
     runs-on: ${{ matrix.runner || 'windows-latest' }}
     name: "Windows — ${{ matrix.artifact }}"
     env:
-      # Ruta corta: la compilación de Vulkan supera los 260 caracteres que admite Windows.
+      # Ruta corta, y sin --target, que añade otra carpeta: la compilación de Vulkan
+      # supera los 260 caracteres que admite Windows.
       CARGO_TARGET_DIR: 'C:\t'
 
     steps:
@@ -275,10 +274,10 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             C:\t
-          key: windows-v2-${{ matrix.backend }}-${{ hashFiles('**/Cargo.lock') }}
+          key: windows-v3-${{ matrix.backend }}-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Compilar
-        run: cargo build --release --locked --target x86_64-pc-windows-msvc --features "${{ matrix.features }}"
+        run: cargo build --release --locked --features "${{ matrix.features }}"
         env:
           LIBCLANG_PATH: 'C:\Program Files\LLVM\bin'
 
@@ -288,7 +287,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory dist | Out-Null
-          Copy-Item C:\t\x86_64-pc-windows-msvc\release\transcriptor.exe dist
+          Copy-Item C:\t\release\transcriptor.exe dist
           $vs  = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
           $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory | Select-Object -Last 1
           Copy-Item "$($crt.FullName)\*.dll" dist
