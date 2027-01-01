@@ -262,10 +262,21 @@ jobs:
         if: matrix.backend == 'vulkan'
         shell: pwsh
         run: |
-          choco install vulkan-sdk -y --no-progress
-          $sdk = Get-ChildItem C:\VulkanSDK | Sort-Object Name -Descending | Select-Object -First 1
-          "VULKAN_SDK=$($sdk.FullName)" >> $env:GITHUB_ENV
-          "$($sdk.FullName)\Bin" >> $env:GITHUB_PATH
+          # La misma versión que en Linux: el compilador de shaders de las más nuevas
+          # (1.4.370) rechaza los de whisper.cpp. Chocolatey no tiene esta.
+          $version = '1.4.313.2'
+          $setup = "$env:RUNNER_TEMP\vulkan-sdk.exe"
+          curl.exe -fsSL --retry 5 -o $setup "https://sdk.lunarg.com/sdk/download/$version/windows/vulkansdk-windows-X64-$version.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'No se pudo descargar el SDK de Vulkan' }
+          if ((Get-FileHash $setup).Hash -ne '34a921d951858274ca8e470e9d0a3b7624db41216b3908ccea9f73c8a1b7500e') {
+            throw 'El SDK de Vulkan descargado no es el esperado'
+          }
+          Start-Process $setup -ArgumentList '--accept-licenses --default-answer --confirm-command install' -Wait
+          $sdk = "C:\VulkanSDK\$version"
+          & "$sdk\Bin\glslc.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw 'El SDK de Vulkan no se ha instalado' }
+          "VULKAN_SDK=$sdk" >> $env:GITHUB_ENV
+          "$sdk\Bin" >> $env:GITHUB_PATH
 
       - name: Caché Cargo
         uses: actions/cache@v4
